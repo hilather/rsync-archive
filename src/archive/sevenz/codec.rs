@@ -162,7 +162,7 @@ pub fn compress_path_with_size(
         if sz > 0 && sz <= SMALL_FILE_ONESHOT {
             let data = match crate::util::retry_interrupted(|| std::fs::read(path)) {
                 Ok(d) => d,
-                Err(e) if crate::util::is_skippable_fs_io(&e) => {
+                Err(e) if crate::util::is_droppable_read_io(&e) => {
                     return Err(Error::Vanished(path.to_path_buf()));
                 }
                 Err(e) => {
@@ -521,7 +521,8 @@ fn compress_lz4_hc(
     Ok(())
 }
 
-/// Like [`copy_hashed`], but maps skippable read errors to [`Error::Vanished`] when `path` is set.
+/// Like [`copy_hashed`], but maps droppable source read errors (vanish/EACCES/ESTALE/EIO)
+/// to [`Error::Vanished`] when `path` is set.
 ///
 /// Retries on `EINTR` ([`std::io::ErrorKind::Interrupted`]) via
 /// [`crate::util::read_retrying`]; Interrupted is **not** a soft-skip kind.
@@ -536,7 +537,7 @@ pub fn copy_hashed_path(
     loop {
         let n = match crate::util::read_retrying(reader, &mut buf) {
             Ok(n) => n,
-            Err(e) if crate::util::is_skippable_fs_io(&e) => {
+            Err(e) if crate::util::is_droppable_read_io(&e) => {
                 return Err(match path {
                     Some(p) => Error::Vanished(p.to_path_buf()),
                     None => Error::Io(e),
@@ -854,6 +855,39 @@ mod tests {
         let err = compress_reader_sized(&mut r, CompressMethod::Lz4, 1, Some(data.len() as u64), 0)
             .unwrap_err();
         assert!(matches!(err, Error::Io(_)), "{err:?}");
+    }
+
+    /// A source-side EIO mid-read drops the member (Vanished) instead of
+    /// aborting the whole create run.
+    #[cfg(unix)]
+    #[test]
+    fn mid_read_eio_maps_to_vanished() {
+        struct EioAfter {
+            sent: usize,
+        }
+        impl Read for EioAfter {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.sent >= 64 {
+                    return Err(std::io::Error::from_raw_os_error(libc::EIO));
+                }
+                let n = (64 - self.sent).min(buf.len());
+                buf[..n].fill(b'q');
+                self.sent += n;
+                Ok(n)
+            }
+        }
+        let mut r = EioAfter { sent: 0 };
+        let path = Path::new("/proc/rsync-archive-eio-test");
+        let err = compress_reader_sized_path(
+            &mut r,
+            CompressMethod::Lzma2,
+            1,
+            Some(4096),
+            0,
+            Some(path),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Vanished(_)), "{err:?}");
     }
 
     /// T5: Interrupted is not soft-skip; copy_hashed_path retries then continues.

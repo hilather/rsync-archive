@@ -60,8 +60,15 @@ pub fn write_tar_zstd(
         return Err(Error::EmptyArchive);
     }
 
-    let file = File::create(path).map_err(|e| {
-        Error::Archive(format!("create tar.zst {}: {e}", path.display()))
+    let file = File::create_new(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            Error::Archive(format!(
+                "partial {} already exists (another run in progress?)",
+                path.display()
+            ))
+        } else {
+            Error::Archive(format!("create tar.zst {}: {e}", path.display()))
+        }
     })?;
 
     let opts = EncodeOptions::new()
@@ -182,7 +189,9 @@ pub fn write_tar_zstd(
 
         let data_offset = pos;
         if let Some(ref mut f) = body_file {
-            stream_reader_exact_or_pad(&mut encoder, f, data_len, &e.abs_path)?;
+            if stream_reader_exact_or_pad(&mut encoder, f, data_len, &e.abs_path)? {
+                stats.padded += 1;
+            }
         }
         pos = pos
             .checked_add(data_len)
@@ -265,12 +274,16 @@ fn write_all_encoded<W: Write>(encoder: &mut Encoder<'_, W>, mut data: &[u8]) ->
 /// Stream exactly `declared_len` bytes. Cap at that length (ignore growth).
 /// Early EOF or skippable mid-read: pad zeros for the remainder and warn so the
 /// tar member size matches the committed header.
+///
+/// Returns `Ok(true)` when the member is not byte-exact versus the source as
+/// read (padded after early EOF / mid-read error, or tail truncated after the
+/// file grew past its committed size).
 fn stream_reader_exact_or_pad<W: Write, R: Read>(
     encoder: &mut Encoder<'_, W>,
     f: &mut R,
     declared_len: u64,
     path: &Path,
-) -> Result<()> {
+) -> Result<bool> {
     let mut buf = vec![0u8; 128 * 1024];
     let mut remaining = declared_len;
     while remaining > 0 {
@@ -284,17 +297,17 @@ fn stream_reader_exact_or_pad<W: Write, R: Read>(
                     Some(&format!("eof got={got}/{declared_len}")),
                 );
                 write_zeros_encoded(encoder, remaining)?;
-                return Ok(());
+                return Ok(true);
             }
             Ok(n) => n,
-            Err(e) if crate::util::is_skippable_fs_io(&e) => {
+            Err(e) if crate::util::is_droppable_read_io(&e) => {
                 crate::util::soft_skip_note_detail(
                     crate::util::SoftKind::Padded,
                     &path.display().to_string(),
                     Some(&format!("io rem={remaining}: {e}")),
                 );
                 write_zeros_encoded(encoder, remaining)?;
-                return Ok(());
+                return Ok(true);
             }
             Err(e) => {
                 return Err(Error::Archive(format!(
@@ -306,7 +319,7 @@ fn stream_reader_exact_or_pad<W: Write, R: Read>(
         write_all_encoded(encoder, &buf[..n])?;
         remaining -= n as u64;
     }
-    Ok(())
+    Ok(crate::util::tail_changed_after_declared(f, path))
 }
 
 fn write_zeros_encoded<W: Write>(encoder: &mut Encoder<'_, W>, mut n: u64) -> Result<()> {
@@ -538,6 +551,31 @@ mod tests {
             gname: String::new(),
             kind: crate::select::MemberKind::File,
         }
+    }
+
+    /// Pad policy reporting: short reads and mid-read growth both flag the
+    /// member as not byte-exact (feeds `CreateWriteStats::padded` / --strict).
+    #[test]
+    fn stream_pad_flags_short_exact_and_grown() {
+        use std::io::Cursor;
+        // Short: declared 10, only 4 available → padded.
+        let mut enc = Encoder::new(Vec::new()).unwrap();
+        let mut r = Cursor::new(vec![b'x'; 4]);
+        assert!(
+            stream_reader_exact_or_pad(&mut enc, &mut r, 10, Path::new("short.bin")).unwrap()
+        );
+        // Exact: declared 4, exactly 4 → not padded.
+        let mut enc = Encoder::new(Vec::new()).unwrap();
+        let mut r = Cursor::new(vec![b'x'; 4]);
+        assert!(
+            !stream_reader_exact_or_pad(&mut enc, &mut r, 4, Path::new("exact.bin")).unwrap()
+        );
+        // Grown: declared 4, 6 available → tail truncated, flagged.
+        let mut enc = Encoder::new(Vec::new()).unwrap();
+        let mut r = Cursor::new(vec![b'x'; 6]);
+        assert!(
+            stream_reader_exact_or_pad(&mut enc, &mut r, 4, Path::new("grew.bin")).unwrap()
+        );
     }
 
     #[test]

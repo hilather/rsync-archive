@@ -60,6 +60,27 @@ pub fn is_retryable_fs_io(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::Interrupted
 }
 
+/// Mid-**read** source failures that drop the member instead of aborting create.
+///
+/// Superset of [`is_skippable_fs_io`]: additionally treats a source-side `EIO`
+/// (failing disk / FUSE / NFS read) as a per-member drop. Rationale: one bad
+/// file should not abort archiving the remaining tree (rsync logs-and-continues;
+/// use `--strict` to turn any drop into exit 1). **Destination** write errors
+/// are never classified here — those always abort.
+pub fn is_droppable_read_io(e: &std::io::Error) -> bool {
+    if is_skippable_fs_io(e) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(libc::EIO)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// Retry `f` while it returns [`std::io::ErrorKind::Interrupted`].
 ///
 /// After [`INTERRUPTED_RETRY_LIMIT`] consecutive interruptions, the last error
@@ -111,6 +132,39 @@ pub fn fs_io_to_error(path: &std::path::Path, e: std::io::Error, context: &str) 
         crate::error::Error::Vanished(path.to_path_buf())
     } else {
         crate::error::Error::Archive(format!("{context} {}: {e}", path.display()))
+    }
+}
+
+/// Probe one byte past a committed/declared size after streaming exactly that
+/// many bytes (tar / seekable create). Detects growth (or a tail I/O error)
+/// after the declared length so it is **reported** (soft `padded` note)
+/// instead of silently dropping the tail. Returns true when the member is not
+/// byte-exact versus the live source.
+pub fn tail_changed_after_declared(
+    f: &mut dyn std::io::Read,
+    path: &std::path::Path,
+) -> bool {
+    let mut probe = [0u8; 1];
+    match read_retrying(f, &mut probe) {
+        Ok(0) => false,
+        Ok(_) => {
+            soft_skip_note_detail(
+                soft_log::SoftKind::Padded,
+                &path.display().to_string(),
+                Some("grew during read; truncated at declared size"),
+            );
+            true
+        }
+        Err(e) => {
+            // Declared content is complete; a tail error only means the file
+            // may have changed at the boundary — note it, do not fail.
+            soft_skip_note_detail(
+                soft_log::SoftKind::Padded,
+                &path.display().to_string(),
+                Some(&format!("tail read after declared size: {e}")),
+            );
+            true
+        }
     }
 }
 

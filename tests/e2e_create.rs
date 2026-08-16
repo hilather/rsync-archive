@@ -243,6 +243,62 @@ fn create_verify_lzma2_reports_non_solid() {
     assert_eq!(reader.read_file("a.txt").unwrap(), b"verify-lzma2");
 }
 
+/// Regression: `-o` inside a SRC tree must never self-archive (the previous
+/// archive at that path, nor partial temps). GNU tar refuses outright; we
+/// silently exclude the output instead.
+#[test]
+fn output_inside_src_is_not_self_archived() {
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.txt"), b"a").unwrap();
+    let out = src.join("out.7z");
+    let src_arg = format!("{}/", src.display());
+
+    // First run creates the archive inside the source tree.
+    bin()
+        .args([
+            "create",
+            "-o",
+            out.to_str().unwrap(),
+            "--force",
+            "--level",
+            "1",
+            &src_arg,
+        ])
+        .assert()
+        .success();
+    assert!(out.exists());
+
+    // Second run: the existing out.7z must not be selected into the new one.
+    let assert = bin()
+        .args([
+            "create",
+            "-o",
+            out.to_str().unwrap(),
+            "--force",
+            "--level",
+            "1",
+            "-n",
+            &src_arg,
+        ])
+        .assert()
+        .success();
+    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    let names: Vec<&str> = stdout.lines().collect();
+    assert_eq!(names, vec!["a.txt"], "output must be self-excluded: {names:?}");
+
+    // Stale partial temps (legacy and pid-suffixed) are excluded too.
+    fs::write(src.join("out.7z.partial"), b"junk").unwrap();
+    fs::write(src.join("out.7z.partial.99999999.0"), b"junk").unwrap();
+    let assert = bin()
+        .args(["create", "-o", out.to_str().unwrap(), "-n", &src_arg])
+        .assert()
+        .success();
+    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["a.txt"], "{stdout}");
+}
+
 #[test]
 fn create_exists_without_force_fails() {
     let dir = tempdir().unwrap();

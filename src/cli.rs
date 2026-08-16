@@ -162,10 +162,10 @@ pub struct CreateArgs {
 
     /// Also pack all files under the process CWD at archive root (trailing-`/` style).
     ///
-    /// Off by default. Skips the `-o` output file and its `.partial` temp. Combines
-    /// with SRC... or `--files-from`, or may be used alone.
+    /// Off by default. Combines with SRC... or `--files-from`, or may be used alone.
     /// **Ignores rsync include/exclude filters** (those apply only to SRC/`--files-from`);
     /// otherwise a trailing `- *` in a filter file would drop every CWD root file.
+    /// (The `-o` output and its partial temps are always excluded, from every source.)
     #[arg(long = "include-cwd", default_value_t = false)]
     pub include_cwd: bool,
 
@@ -255,7 +255,10 @@ pub struct CreateArgs {
     #[arg(long = "newer-than", value_name = "DURATION")]
     pub newer_than: Option<String>,
 
-    /// After write, verify archive (member count / sample extract by format).
+    /// Verify the finished archive before commit (member count / sample extract by format).
+    ///
+    /// Runs on the finished partial before the atomic rename: a failed verify removes
+    /// the partial and keeps any previous `-o` file intact.
     #[arg(long = "verify")]
     pub verify: bool,
 
@@ -266,6 +269,15 @@ pub struct CreateArgs {
     /// print a warning and succeed without writing an output file.
     #[arg(long = "allow-empty")]
     pub allow_empty: bool,
+
+    /// Exit 1 when the archive was created but members vanished or were padded.
+    ///
+    /// Default behavior archives what it can: vanished members are omitted
+    /// (7z/seekable) and short mid-reads are zero-padded (tar formats), exit 0.
+    /// With `--strict` the archive is still written, but create exits 1 (like
+    /// rsync's exit 23) so automation can tell "complete" from "degraded".
+    #[arg(long = "strict")]
+    pub strict: bool,
 
     /// Source paths (dirs/files). Required unless `--files-from` or `--include-cwd`.
     /// Trailing `/` strips dir name.
@@ -314,7 +326,7 @@ pub struct EmbedArgs {
     #[arg(long = "allow-any", conflicts_with = "require_7z")]
     pub allow_any: bool,
 
-    /// After write, verify master archive (list/test members).
+    /// Verify the master archive before commit (list/test members; failed verify keeps previous `-o`).
     #[arg(long = "verify")]
     pub verify: bool,
 
@@ -347,12 +359,18 @@ impl CreateArgs {
         ) {
             // `--method` defaults to lzma2; only reject non-default values so
             // non-7z formats can be used without forcing users to omit --method.
-            if self.method != "lzma2" {
-                return Err(format!(
-                    "--method is for 7z format only (got --method {}); omit --method with --format {}",
-                    self.method,
-                    format.as_str()
-                ));
+            // Parse case-insensitively so `--method LZMA2` (the default in
+            // another spelling) is not spuriously rejected.
+            match crate::archive::CompressMethod::parse(&self.method) {
+                Ok(crate::archive::CompressMethod::Lzma2) => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "--method is for 7z format only (got --method {}); omit --method with --format {}",
+                        self.method,
+                        format.as_str()
+                    ));
+                }
+                Err(e) => return Err(e.to_string()),
             }
         }
         Ok(())
@@ -433,6 +451,53 @@ mod tests {
     }
 
     #[test]
+    fn non_sevenz_allows_default_method_aliases() {
+        // `--method LZMA2` (case variant of the default) must not be rejected
+        // for non-7z formats; a genuinely different method still errors.
+        let mut args = CreateArgs {
+            output: PathBuf::from("o.tar.zst"),
+            format: Some(OutputFormat::TarZstd),
+            dry_run: true,
+            force: false,
+            exclude: vec![],
+            include: vec![],
+            exclude_from: vec![],
+            include_from: vec![],
+            files_from: None,
+            files_from_skip_missing: false,
+            include_cwd: false,
+            filter_from: vec![],
+            filter: vec![],
+            level: 5,
+            method: "LZMA2".into(),
+            threads: None,
+            encode_concurrency: 0,
+            encode_size_budget: "500M".into(),
+            dir_max_size: vec![],
+            dir_max_size_from: None,
+            dir_max_files: vec![],
+            dir_max_files_from: None,
+            file_size_from: None,
+            max_total_size: None,
+            max_files: None,
+            max_size: None,
+            min_size: None,
+            newer_than: None,
+            verify: false,
+            allow_empty: false,
+            strict: false,
+            sources: vec![".".into()],
+        };
+        args.validate().unwrap();
+        args.method = "lzma".into();
+        args.validate().unwrap();
+        args.method = "zstd".into();
+        assert!(args.validate().is_err());
+        args.method = "bogus".into();
+        assert!(args.validate().is_err());
+    }
+
+    #[test]
     fn seekable_rejects_non_default_method() {
         let args = CreateArgs {
             output: PathBuf::from("o.zst"),
@@ -465,6 +530,7 @@ mod tests {
             newer_than: None,
             verify: false,
             allow_empty: false,
+            strict: false,
             sources: vec![".".into()],
         };
         let err = args.validate().unwrap_err();

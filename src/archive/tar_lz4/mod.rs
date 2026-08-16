@@ -76,8 +76,15 @@ pub fn write_tar_lz4(
     }
     let _ = level; // lz4_flex frame encoder has no fine-grained level knob (same as 7z lz4 fast path)
 
-    let file = File::create(path).map_err(|e| {
-        Error::Archive(format!("create tar.lz4 {}: {e}", path.display()))
+    let file = File::create_new(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            Error::Archive(format!(
+                "partial {} already exists (another run in progress?)",
+                path.display()
+            ))
+        } else {
+            Error::Archive(format!("create tar.lz4 {}: {e}", path.display()))
+        }
     })?;
 
     let mut writer = MultiFrameWriter::new(file, DEFAULT_FRAME_SIZE as usize);
@@ -188,7 +195,9 @@ pub fn write_tar_lz4(
 
         let data_offset = pos;
         if let Some(ref mut f) = body_file {
-            stream_reader_exact_or_pad(&mut writer, f, data_len, &e.abs_path)?;
+            if stream_reader_exact_or_pad(&mut writer, f, data_len, &e.abs_path)? {
+                stats.padded += 1;
+            }
         }
         pos = pos
             .checked_add(data_len)
@@ -365,12 +374,16 @@ fn write_frame_table_footer<W: Write>(
 
 /// Stream exactly `declared_len` bytes. Cap at that length (ignore growth).
 /// Early EOF or skippable mid-read: pad zeros for the remainder and warn.
+///
+/// Returns `Ok(true)` when the member is not byte-exact versus the source as
+/// read: zero-padded after early EOF / skippable mid-read, or the file grew
+/// during the read and the tail was truncated at the committed size.
 fn stream_reader_exact_or_pad<W: Write, R: Read>(
     writer: &mut MultiFrameWriter<W>,
     f: &mut R,
     declared_len: u64,
     path: &Path,
-) -> Result<()> {
+) -> Result<bool> {
     let mut buf = vec![0u8; 128 * 1024];
     let mut remaining = declared_len;
     while remaining > 0 {
@@ -384,17 +397,17 @@ fn stream_reader_exact_or_pad<W: Write, R: Read>(
                     Some(&format!("eof got={got}/{declared_len}")),
                 );
                 write_zeros_writer(writer, remaining)?;
-                return Ok(());
+                return Ok(true);
             }
             Ok(n) => n,
-            Err(e) if crate::util::is_skippable_fs_io(&e) => {
+            Err(e) if crate::util::is_droppable_read_io(&e) => {
                 crate::util::soft_skip_note_detail(
                     crate::util::SoftKind::Padded,
                     &path.display().to_string(),
                     Some(&format!("io rem={remaining}: {e}")),
                 );
                 write_zeros_writer(writer, remaining)?;
-                return Ok(());
+                return Ok(true);
             }
             Err(e) => {
                 return Err(Error::Archive(format!(
@@ -406,7 +419,7 @@ fn stream_reader_exact_or_pad<W: Write, R: Read>(
         writer.write_all(&buf[..n])?;
         remaining -= n as u64;
     }
-    Ok(())
+    Ok(crate::util::tail_changed_after_declared(f, path))
 }
 
 fn write_zeros_writer<W: Write>(writer: &mut MultiFrameWriter<W>, mut n: u64) -> Result<()> {
@@ -632,7 +645,16 @@ fn parse_frame_table(buf: &[u8]) -> Result<FrameTable> {
             "tar.lz4: unsupported frame table version {version}"
         )));
     }
-    let count = u64::from_le_bytes(buf[12..20].try_into().unwrap()) as usize;
+    let count = u64::from_le_bytes(buf[12..20].try_into().unwrap());
+    // Guard against corrupt counts before pre-allocating: 32 bytes per entry
+    // plus the 16-byte totals trailer must fit in the buffer.
+    let max_possible = (buf.len().saturating_sub(20 + 16)) / 32;
+    if count > max_possible as u64 {
+        return Err(Error::Archive(format!(
+            "tar.lz4: frame count {count} exceeds table capacity"
+        )));
+    }
+    let count = count as usize;
     let mut pos = 20usize;
     let mut frames = Vec::with_capacity(count);
     for i in 0..count {
@@ -756,6 +778,19 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    /// Corrupt frame table with absurd frame count errors instead of
+    /// pre-allocating a huge Vec.
+    #[test]
+    fn parse_frame_table_rejects_absurd_count() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(FRAME_TABLE_MAGIC);
+        buf.extend_from_slice(&FRAME_TABLE_VERSION.to_le_bytes());
+        buf.extend_from_slice(&u64::MAX.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 16]);
+        let err = parse_frame_table(&buf).unwrap_err();
+        assert!(format!("{err}").contains("count"), "{err}");
+    }
 
     fn entry(
         dir: &Path,

@@ -18,6 +18,12 @@ pub const DEFAULT_DIR_MODE: u32 = 0o755;
 /// Max value storable in a classic ustar 7-digit octal field (mode/uid/gid style).
 const USTAR_OCTAL7_MAX: u64 = 0o7777777;
 
+/// Max value storable in a ustar 11-digit octal field (size/mtime): 8 GiB − 1.
+/// Larger values are carried in a pax `size=` / `mtime=` record and the
+/// classic field is clamped to this max (never silently truncated to low
+/// digits, which would desynchronize sequential tar readers).
+const USTAR_OCTAL11_MAX: u64 = 0o77777777777;
+
 /// Ustar uname (265–296) / gname (297–328) field width in bytes.
 const USTAR_UGNAME_LEN: usize = 32;
 
@@ -205,6 +211,10 @@ fn octal7_fits(val: u64) -> bool {
     val <= USTAR_OCTAL7_MAX
 }
 
+fn octal11_fits(val: u64) -> bool {
+    val <= USTAR_OCTAL11_MAX
+}
+
 /// Build one pax length-prefixed record, adjusting the length field until stable.
 fn pax_record(key: &str, value: &str) -> Result<String> {
     // "LEN key=value\n" where LEN is the total record length in decimal.
@@ -221,7 +231,9 @@ fn pax_record(key: &str, value: &str) -> Result<String> {
     }
 }
 
-/// Extended header body for path, linkpath, oversized numeric ids, and long uname/gname.
+/// Extended header body for path, linkpath, oversized numeric ids, long
+/// uname/gname, and oversized size/mtime (members ≥ 8 GiB).
+#[allow(clippy::too_many_arguments)]
 fn pax_body(
     path: Option<&str>,
     linkpath: Option<&str>,
@@ -229,6 +241,8 @@ fn pax_body(
     gid: Option<u32>,
     uname: Option<&str>,
     gname: Option<&str>,
+    size: Option<u64>,
+    mtime: Option<u64>,
 ) -> Result<Vec<u8>> {
     let mut body = String::new();
     if let Some(p) = path {
@@ -236,6 +250,12 @@ fn pax_body(
     }
     if let Some(p) = linkpath {
         body.push_str(&pax_record("linkpath", p)?);
+    }
+    if let Some(s) = size {
+        body.push_str(&pax_record("size", &s.to_string())?);
+    }
+    if let Some(m) = mtime {
+        body.push_str(&pax_record("mtime", &m.to_string())?);
     }
     if let Some(u) = uid {
         body.push_str(&pax_record("uid", &u.to_string())?);
@@ -255,6 +275,7 @@ fn pax_body(
     Ok(body.into_bytes())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pax_extended_block(
     path: Option<&str>,
     linkpath: Option<&str>,
@@ -262,8 +283,10 @@ fn pax_extended_block(
     gid: Option<u32>,
     uname: Option<&str>,
     gname: Option<&str>,
+    size: Option<u64>,
+    mtime: Option<u64>,
 ) -> Result<Vec<u8>> {
-    let rec_bytes = pax_body(path, linkpath, uid, gid, uname, gname)?;
+    let rec_bytes = pax_body(path, linkpath, uid, gid, uname, gname, size, mtime)?;
     let mut out = Vec::new();
     // Pax header itself uses trivial ownership (root / 0644).
     out.extend_from_slice(&ustar_header_raw(
@@ -448,6 +471,10 @@ pub fn build_tar_headers(path: &str, meta: &TarMemberMeta) -> Result<Vec<u8>> {
     let gid_needs_pax = !octal7_fits(meta.gid as u64);
     let uname_needs_pax = ugname_needs_pax(&meta.uname);
     let gname_needs_pax = ugname_needs_pax(&meta.gname);
+    // Members ≥ 8 GiB (and far-future mtimes) cannot fit the 11-digit octal
+    // ustar fields: carry the real values in pax; the classic fields clamp.
+    let size_needs_pax = !octal11_fits(meta.size);
+    let mtime_needs_pax = !octal11_fits(meta.mtime);
 
     let mut out = Vec::new();
     if path_needs_pax
@@ -456,16 +483,22 @@ pub fn build_tar_headers(path: &str, meta: &TarMemberMeta) -> Result<Vec<u8>> {
         || gid_needs_pax
         || uname_needs_pax
         || gname_needs_pax
+        || size_needs_pax
+        || mtime_needs_pax
     {
         out.extend_from_slice(&pax_extended_block(
             path_needs_pax.then_some(path.as_str()),
-            link_needs_pax
-                .then(|| meta.link_target.as_deref())
-                .flatten(),
+            if link_needs_pax {
+                meta.link_target.as_deref()
+            } else {
+                None
+            },
             uid_needs_pax.then_some(meta.uid),
             gid_needs_pax.then_some(meta.gid),
             uname_needs_pax.then_some(meta.uname.as_str()),
             gname_needs_pax.then_some(meta.gname.as_str()),
+            size_needs_pax.then_some(meta.size),
+            mtime_needs_pax.then_some(meta.mtime),
         )?);
     }
 
@@ -547,8 +580,10 @@ pub fn ustar_header_raw(
     };
     write_octal_field(&mut h[108..116], uid_field, 7);
     write_octal_field(&mut h[116..124], gid_field, 7);
-    write_octal_field(&mut h[124..136], size, 11);
-    write_octal_field(&mut h[136..148], mtime, 11);
+    // Oversize size/mtime are carried in a pax record; clamp the classic
+    // fields to the max encodable value instead of truncating to low digits.
+    write_octal_field(&mut h[124..136], size.min(USTAR_OCTAL11_MAX), 11);
+    write_octal_field(&mut h[136..148], mtime.min(USTAR_OCTAL11_MAX), 11);
     // checksum field temporarily spaces
     h[148..156].fill(b' ');
     h[156] = typeflag;
@@ -633,6 +668,14 @@ pub fn parse_index(buf: &[u8]) -> Result<TarMemberIndex> {
         )));
     }
     let count = u64::from_le_bytes(buf[12..20].try_into().unwrap());
+    // Guard against corrupt/huge counts before pre-allocating: each member is
+    // at least name_len(8) + 44 bytes of fixed fields.
+    let max_possible = (buf.len().saturating_sub(20)) / 52;
+    if count > max_possible as u64 {
+        return Err(Error::Archive(format!(
+            "tar index: member count {count} exceeds buffer capacity"
+        )));
+    }
     let mut pos = 20usize;
     let mut members = Vec::with_capacity(count as usize);
     for i in 0..count {
@@ -710,6 +753,58 @@ mod tests {
             link_target: None,
             is_hard_link: false,
         }
+    }
+
+    #[test]
+    fn huge_size_uses_pax_and_clamps_octal_field() {
+        // Regression: 8 GiB does not fit the 11-digit octal ustar size field;
+        // it must go to a pax `size=` record with the classic field clamped —
+        // never silently truncated to low digits (stream desync for tar readers).
+        let big = 8u64 * 1024 * 1024 * 1024;
+        let meta = file_meta(big, 0o644, 0, 0);
+        let hdr = build_tar_headers("big.bin", &meta).unwrap();
+        assert!(hdr.len() > 512, "pax block + ustar header expected");
+        let text = String::from_utf8_lossy(&hdr);
+        assert!(
+            text.contains("size=8589934592\n"),
+            "pax size record present: {text:?}"
+        );
+        // pax extended header is typeflag 'x'
+        assert_eq!(hdr[156], b'x');
+        // The real ustar header (last 512 bytes) has the clamped octal field.
+        let u = &hdr[hdr.len() - 512..];
+        let size_field = std::str::from_utf8(&u[124..135]).unwrap();
+        assert_eq!(size_field, "77777777777", "clamped to 11-digit octal max");
+        assert_eq!(u[156], b'0');
+    }
+
+    #[test]
+    fn small_size_stays_single_ustar_header() {
+        let meta = file_meta(5, 0o644, 0, 0);
+        let hdr = build_tar_headers("a.bin", &meta).unwrap();
+        assert_eq!(hdr.len(), 512, "no pax block for in-range size");
+        let size_field = std::str::from_utf8(&hdr[124..135]).unwrap();
+        assert_eq!(size_field.trim_end_matches('\0'), "00000000005");
+    }
+
+    #[test]
+    fn huge_mtime_uses_pax() {
+        let mut meta = file_meta(1, 0o644, 0, 0);
+        meta.mtime = 0o77777777777 + 1; // beyond 11-digit octal
+        let hdr = build_tar_headers("a.bin", &meta).unwrap();
+        let text = String::from_utf8_lossy(&hdr);
+        assert!(text.contains(&format!("mtime={}\n", 0o77777777777u64 + 1)));
+    }
+
+    #[test]
+    fn parse_index_rejects_absurd_count() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(INDEX_MAGIC);
+        buf.extend_from_slice(&INDEX_VERSION.to_le_bytes());
+        buf.extend_from_slice(&u64::MAX.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 64]);
+        let err = parse_index(&buf).unwrap_err();
+        assert!(format!("{err}").contains("count"), "{err}");
     }
 
     #[test]

@@ -58,6 +58,77 @@ fn create_tar_zstd_roundtrip_list_extract() {
     );
 }
 
+/// Regression (≥ 8 GiB): the ustar size field cannot hold it — the member must
+/// carry a pax `size=` record with the classic field clamped, and the member
+/// index must still report the true length. Sparse file keeps the fixture cheap
+/// (the write streams real zeros; reads via the index touch only the header).
+#[test]
+fn create_tar_zstd_huge_sparse_member_uses_pax_size() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("tree");
+    fs::create_dir_all(&root).unwrap();
+    let huge = root.join("huge.bin");
+    let size: u64 = 8 * 1024 * 1024 * 1024 + 123; // just past the octal limit
+    {
+        let f = fs::File::create(&huge).unwrap();
+        f.set_len(size).unwrap(); // sparse
+    }
+
+    let out = dir.path().join("huge.tar.zst");
+    bin()
+        .args([
+            "create",
+            "-o",
+            out.to_str().unwrap(),
+            "--format",
+            "tar-zstd",
+            "--level",
+            "1",
+            &format!("{}/", root.display()),
+        ])
+        .assert()
+        .success();
+
+    let index = rsync_archive::list_tar_zstd_members(&out).unwrap();
+    let m = index.get("huge.bin").expect("huge.bin in index");
+    assert_eq!(m.data_len, size, "index carries the true length");
+
+    // Read only the member's header region through the seekable decoder.
+    let file = fs::File::open(&out).unwrap();
+    let mut decoder = zeekstd::Decoder::new(file).unwrap();
+    decoder.set_offset(m.tar_header_offset).unwrap();
+    let mut hdr = [0u8; 4096];
+    {
+        let mut filled = 0;
+        while filled < hdr.len() {
+            let n = decoder.decompress(&mut hdr[filled..]).unwrap();
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+    }
+    let text = String::from_utf8_lossy(&hdr);
+    assert!(
+        text.contains(&format!("size={size}\n")),
+        "pax size record in header region"
+    );
+    // pax extended block first (typeflag 'x'), then the member's ustar header.
+    assert_eq!(hdr[156], b'x');
+    // Skip the pax block: its own ustar header's size field (octal) is the
+    // record body length; the member header follows the padded records.
+    let pax_len_field = std::str::from_utf8(&hdr[124..136]).unwrap();
+    let pax_len = u64::from_str_radix(pax_len_field.trim_end_matches('\0').trim(), 8).unwrap();
+    let ustar_off = 512 + pax_len.div_ceil(512) as usize * 512;
+    assert_eq!(&hdr[ustar_off + 257..ustar_off + 262], b"ustar");
+    assert_eq!(hdr[ustar_off + 156], b'0');
+    let size_field = std::str::from_utf8(&hdr[ustar_off + 124..ustar_off + 135]).unwrap();
+    assert_eq!(
+        size_field, "77777777777",
+        "classic size field clamps to 11-digit octal max"
+    );
+}
+
 /// Two hard-linked files: one regular member with data, one hard-link member with data_len 0.
 /// Header typeflag `'1'` is covered by unit tests; this checks CLI create + extract path.
 #[cfg(unix)]
