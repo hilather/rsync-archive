@@ -62,7 +62,7 @@ The final `index_start` is always the last 8 uncompressed bytes, so readers can:
 | Frame size | **2 MiB** uncompressed | `FrameSizePolicy::Uncompressed` |
 | Level | CLI `--level` 0–9 | Mapped directly to zstd level |
 | Checksums | on | Frame checksums enabled |
-| Atomic write | `OUT.partial` → rename | Same as 7z create |
+| Atomic write | unique `OUT.partial.<pid>.<seq>` → fsync → rename | Same as 7z create |
 
 `--method` applies only to **7z** create. Combining a non-default `--method` with seekable-zstd is a **usage error**.
 

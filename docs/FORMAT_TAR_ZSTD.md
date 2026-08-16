@@ -61,8 +61,8 @@ Readers: seek to `size_decomp - 8`, read `index_start`, parse index, then
 | Field | Source |
 |-------|--------|
 | path | `SelectedEntry.archive_name` (ustar name/prefix or pax `path=`) |
-| size | **post-open re-stat** for regular files (not selection size); directories, symlinks, and hard links: always 0. Soft-fail: skippable open skips member; short read after header is zero-padded |
-| mtime | `mtime_unix` or 0 (directories: statted from real dir when available; links: `lstat`) |
+| size | **post-open re-stat** for regular files (not selection size); directories, symlinks, and hard links: always 0. Soft-fail: skippable open skips member; short read after header is zero-padded. **≥ 8 GiB** (does not fit 11-digit octal): pax `size=` carries the true length, classic field clamps to `77777777777` (no silent truncation / stream desync) |
+| mtime | `mtime_unix` or 0 (directories: statted from real dir when available; links: `lstat`); values beyond 11-digit octal go to pax `mtime=` |
 | mode | `st_mode & 0o7777` at selection (default `0644` if unknown; dirs default `0755`) |
 | uid / gid | at selection (0 if unknown / non-Unix); pax if &gt; 7-digit octal |
 | uname / gname | resolved at selection via `getpwuid_r` / `getgrgid_r` (empty if unknown / non-Unix); ustar fields (32 bytes); pax `uname=` / `gname=` when longer |

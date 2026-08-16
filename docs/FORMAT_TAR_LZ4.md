@@ -58,7 +58,7 @@ for each member:
 u64 LE       index_start   // final 8 bytes of uncompressed payload
 ```
 
-Same member metadata as [`FORMAT_TAR_ZSTD.md`](FORMAT_TAR_ZSTD.md) (mode/uid/gid from selection; uname/gname in tar headers only; **directory members** for parent prefixes; **symlinks** as `typeflag='2'` and **hard links** as `typeflag='1'`, both with no data body, `data_len=0` in index). Regular-file **size** is post-open re-stat (soft-fail / pad policy same as tar.zst).
+Same member metadata as [`FORMAT_TAR_ZSTD.md`](FORMAT_TAR_ZSTD.md) (mode/uid/gid from selection; uname/gname in tar headers only; **directory members** for parent prefixes; **symlinks** as `typeflag='2'` and **hard links** as `typeflag='1'`, both with no data body, `data_len=0` in index). Regular-file **size** is post-open re-stat (soft-fail / pad policy same as tar.zst; ≥ 8 GiB members use pax `size=` with the octal field clamped, same as tar.zst).
 
 ### Frame table (`RATLFRM1`, version 1)
 

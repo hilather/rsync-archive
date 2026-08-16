@@ -67,7 +67,7 @@ archiveconverter converts **existing** solid nests → non-solid. rsync-archive 
 7. **Agent documentation policy**: `AGENTS.md`, `README.md`, full `.grok/skills/keep-docs-current/SKILL.md` as early deliverables; design stays external unless copied in later.
 8. **Agent regression test policy**: every behavior-changing commit/PR must include automated tests (K30); full `.grok/skills/keep-tests-current/SKILL.md` in Stage 0.
 9. **Testable filter engine**: unit parity against documented rsync rule behavior for the **frozen v1 subset**.
-10. **Atomic outputs**: write `OUT.partial` (or same-dir tempfile), rename to `-o` only after successful `finish()`.
+10. **Atomic outputs**: write `OUT.partial.<pid>.<seq>` (same-dir unique tempfile; legacy name was `OUT.partial`), fsync, rename to `-o` only after successful `finish()` (and after `--verify` when set).
 11. **Safe overwrite**: error if `-o` exists unless `--force`.
 
 ### Non-goals (v1)
@@ -107,7 +107,7 @@ archiveconverter converts **existing** solid nests → non-solid. rsync-archive 
 | K13 | **Sequential pack append for create v1** | Correctness first; parallel encode is Stage 8+. |
 | K14 | **Deps: clap, sevenz-rust2 (read/test), lzma-rust2 (default), optional liblzma feature, crc32fast, thiserror, tracing, walkdir, tempfile. No rayon until Stage 8.** | Pure-rust default builds; no early MT dependency. |
 | K15 | **Overwrite: error if `-o` exists unless `--force`** | Safer for archives; `--force` is a v1 flag. |
-| K16 | **Atomic write: `OUT.partial` (same directory) → `finish()` → rename to `-o`** | Crash/Ctrl-C must not leave a fake finished archive at the final path. |
+| K16 | **Atomic write: `OUT.partial` (same directory) → `finish()` → rename to `-o`** | Crash/Ctrl-C must not leave a fake finished archive at the final path. *(2026-08: partial is now `OUT.partial.<pid>.<seq>`, fsynced pre-rename; `--verify` gates the rename.)* |
 | K17 | **`--files-from` paths relative to CWD** (absolute paths allowed); see **K26** for full mode | One clear base; matches common CLI tools. |
 | K18 | **No explicit directory members; empty dirs not preserved** | Paths imply parents; matches archiveconverter HeaderFile model. |
 | K19 | **Embed v1: regular files; default warn if missing 7z magic; `--require-7z` hard-errors; `--allow-any` silences magic check for arbitrary store blobs** | Product is “master of 7zs” by default; escape hatch explicit. |
@@ -534,7 +534,7 @@ rsync-archive embed -o MASTER.7z [OPTIONS] FILE...
 | 1 | Operational error (I/O, empty write selection, collision, missing magic with `--require-7z`, output exists without `--force`) |
 | 2 | CLI usage error |
 
-No partial-success multi-code scheme in v1 (unlike rsync 23/24).
+No partial-success multi-code scheme in v1 (unlike rsync 23/24). *(2026-08: `--strict` adds the exit-1-on-degraded signal — archive still written.)*
 
 ---
 

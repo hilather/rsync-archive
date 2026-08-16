@@ -144,6 +144,12 @@ Exceeding either → `Error::FilterFileTooLarge`.
 
 ## Pattern parse
 
+**Unsupported syntax warns (does not silently mis-match):** a `[` in the pattern logs
+a parse-time warning — character classes are outside the v1 dialect and brackets match
+**literally** (rsync would glob them). A `\` logs a warning and is treated as `/`
+(path separator for Windows-style patterns) — rsync's wildcard-escaping meaning is
+**not** implemented.
+
 For a raw pattern string `pat`:
 
 1. **Dir-only:** if `pat` ends with `/`, set `dir_only = true` and strip trailing `/`
@@ -258,6 +264,14 @@ Return **true** unless it is clear that neither `D` nor any `D/...` can match:
 | Full-path without `**` | true if pattern segments are compatible with prefix `D` (pattern can match `D` or longer paths under `D`); false if clearly disjoint (e.g. anchored/full `other/...` vs dir `skipme`) |
 
 **Invariant:** Prefer **walking too much** (false negative on prune) over **missing Included files** (false positive prune).
+
+> **Verified rsync divergence (deliberate):** rsync never scans an excluded directory,
+> so with `+ skipme/keep.txt` **before** `- skipme/`, rsync transfers nothing from
+> `skipme/` — while rsync-archive's conservative prune enters `skipme/` and the
+> first-match include **keeps** `skipme/keep.txt`. Verified against rsync 3.2.7
+> (2026-08). The selected set differs only in this include-before-dir-exclude shape;
+> exclude-first orderings match rsync exactly (the dir-only exclude still wins via
+> ancestor matching). Trade-off: friendlier includes at the cost of extra walk I/O.
 
 Examples:
 
@@ -388,10 +402,20 @@ get live parity.
 Directory walks soft-skip common transient failures (`ENOENT`, `EACCES`, …) so packing
 broad trees (especially `/`, `/tmp`, or `--include-cwd` when CWD is `/`) does not abort on
 `/proc` races, vanished temp files between readdir and `stat`, or unreadable dirs.
-On Unix, when the walk root is **not** under `/proc`, `/sys`, `/dev`, or `/run`, those
-virtual filesystems are not entered. Explicit `--files-from` paths that are missing or
-unreadable **error by default** (user-listed path); pass **`--files-from-skip-missing`** to
-soft-skip those lines instead. See also **Encode soft-skip / live tree races** below.
+Walk-time skips are counted (`skipped_special`) **and** sampled into the soft-skip log
+as `vanished`. On Unix, when the walk root is **not** under `/proc`, `/sys`, `/dev`, or
+`/run`, those virtual filesystems are not entered. Explicit `--files-from` paths that are
+missing or unreadable **error by default** (user-listed path); pass
+**`--files-from-skip-missing`** to soft-skip those lines instead. See also **Encode
+soft-skip / live tree races** below.
+
+A symlink named **explicitly as a SRC argument** is *followed* (rsync command-line-arg
+behavior); members keep the link's name, not the resolved target's. Symlinks found
+*during* recursion stay link members (tar) / counted skips (7z, seekable).
+
+The create **`-o` output and its in-progress partial temps** (`OUT.partial*`) are excluded
+from selection for **every** source kind (SRC walks, `--files-from`, `--include-cwd`), so
+the tool never archives its own output, even when `-o` sits inside a source tree.
 
 Walk and `--files-from` select:
 
@@ -414,6 +438,10 @@ Walk and `--files-from` select:
 - Metadata for links uses **lstat** (`symlink_metadata`): mode/uid/gid/mtime.
 - Symlinks and hard links participate in collision checks, dir budgets (size 0),
   and global `--max-files`.
+- **Count-cap tie-break:** newest-mtime-first ranking ties (e.g. a hard link and its
+  body, which share an inode and mtime) keep the regular-**file body first**, then
+  `archive_name` ascending — a count cap can never evict an inode's only body while
+  keeping its hard-link member (which would be dropped as dangling downstream).
 - **Format encoding:**
   - **tar-zstd / tar-lz4:** emit symlink members (ustar typeflag `'2'`) and hard-link
     members (typeflag `'1'`, linkname = first archive path / pax `linkpath` when long).
@@ -438,15 +466,20 @@ Create separates **selection** (walk / `--files-from` / filters / budgets) from 
 | **Walk / readdir** | `ENOENT`, `EACCES`, `ESTALE` on dirs/files during collection → skip that path (not abort) | walk-time continue / counters |
 | **Open at encode** | Selected regular file vanishes or becomes unreadable (`ENOENT` / `EACCES` / `ESTALE`) → member omitted from archive | `SelectionStats.skipped_vanished` |
 | **Mid-read — 7z** | Skippable I/O after open → **soft-skip** the member with **pack rollback** (sequential stream path truncates partial pack bytes). Parallel 7z encodes each member **to memory first**, then appends only on success — vanish mid-compress soft-skips with no orphan pack. | `skipped_vanished` |
-| **Mid-read — tar / seekable-zstd** | After open, **re-stat** sets the declared size for header/index (not selection size). Early EOF or skippable mid-read → **zero-pad** to the declared size and **warn** (stderr + tracing). Archive stays **structurally valid**; content may be truncated/padded. | member kept (padded); warn |
-| **Size grow (tar / seekable)** | Re-stat after open uses the **actual full size** (not the selection-time cap), so growth between selection and open is archived. | — |
-| **Size shrink after re-stat** | If the file shrinks further **after** the header size is committed (tar/seekable), short read is **zero-padded** (see above). 7z streams actual bytes until EOF / skippable I/O (soft-skip + rollback). | pad or soft-skip |
+| **Mid-read — tar / seekable-zstd** | After open, **re-stat** sets the declared size for header/index (not selection size). Early EOF or skippable mid-read → **zero-pad** to the declared size and **warn** (stderr + tracing). Archive stays **structurally valid**; content may be truncated/padded. Padded members are counted (`CreateWriteStats.padded`) and trip **`--strict`** (exit 1 after the archive is still written). | member kept (padded); warn |
+| **Size grow (tar / seekable)** | Re-stat after open uses the **actual full size** (not the selection-time cap), so growth between selection and open is archived. Growth **during** the read is truncated at the committed size and counted as padded. | padded when grown mid-read |
+| **Size shrink after re-stat** | If the file shrinks further **after** the header size is committed (tar/seekable), short read is **zero-padded** (see above). 7z streams actual bytes until EOF / skippable I/O (soft-skip + rollback); shrink to **zero** records a canonical empty-flag member (codec end-marker bytes rolled back). | pad or soft-skip |
+| **Grown past empty (7z)** | A file selected as 0 bytes that has content at open is archived with its **real current content** (not a phantom empty member). | — |
 
 ### Skippable I/O kinds
 
 Soft-skip / pad helpers use `util::is_skippable_fs_io` and `Error::Vanished`:
 
-- **Skippable:** `NotFound`, `PermissionDenied`, `StaleNetworkFileHandle` (and raw `ESTALE` on Unix).
+- **Skippable (walk/open):** `NotFound`, `PermissionDenied`, `StaleNetworkFileHandle` (and raw `ESTALE` on Unix).
+- **Droppable (mid-read, source side):** the skippable kinds **plus** `EIO` — one bad sector/file
+  drops that member (7z rolls back the pack; tar/seekable pad to the committed size) instead of
+  aborting the whole run. Counted as vanished/padded and trips `--strict`. **Destination** write
+  errors always abort.
 - **Not soft-skip:** generic timeouts, `InvalidInput`, programmer errors.
 - **`Interrupted` (EINTR):** **not** skippable (`is_skippable_fs_io` returns false). Interrupted syscalls are **retryable**; treating them as vanish/pad would drop or zero-fill content incorrectly. Call sites should **retry** on EINTR rather than skip or fail permanently.
 
@@ -600,7 +633,7 @@ limits cap how many selected files are kept under a directory **tree**.
 - **N** — non-negative integer (max files kept under the tree).
 - **Scope:** **recursive** under `PATH/` (same as size budgets). Nested limits: **longest matching prefix** wins. Collection filters are an independent rule set.
 - **Ordering:** under each limit, sort by **mtime descending**, then `archive_name` ascending; keep the first `N`.
-- **List file:** blank lines and `#` comments skipped; same size/line caps as other from-files; duplicate prefixes (CLI ↔ file) error.
+- **List file:** blank lines and `#` comments skipped; same size/line caps as other from-files; duplicate prefixes **on the CLI error**, while a file line duplicating an earlier prefix (CLI or file) is **logged and ignored** (first wins).
 - **Logging (compact):** same style as size budgets — `dir-max-files PATH/=N: kept … skip …` plus path:size lists.
 - **Counters:** `SelectionStats.skipped_dir_file_limit`.
 - **Dry-run:** same `build_selection` path as write.
@@ -626,8 +659,9 @@ member names are archive-**root** relative (`./a.txt` → `a.txt`, not `cwdname/
 
 - Combines with `SRC...` or `--files-from` (merge; `archive_name` collisions error).
 - May be used **alone** (no `SRC` / `--files-from`).
-- Always skips the create **`-o`** path and its **`{out}.partial`** sibling so the tool
-  does not archive its own output or in-progress temp.
+- The create **`-o`** path and its **`{out}.partial*`** temps are excluded centrally for
+  **all** sources (SRC walks, `--files-from`, and CWD), so the tool never archives its
+  own output or in-progress temps.
 - **Does not apply rsync include/exclude / `--filter-from` rules.** Those filters apply
   only to SRC / `--files-from` selection. CWD packing is “everything under CWD at
   archive root” (still subject to later size/count restrictions: dir budgets,
