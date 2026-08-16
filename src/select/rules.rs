@@ -195,8 +195,24 @@ pub fn parse_rule(action: RuleAction, pat: &str) -> Result<Rule> {
         )));
     }
 
-    // Normalize `\` → `/` in pattern (path-style patterns from Windows notes)
+    // Normalize `\` → `/` in pattern (path-style patterns from Windows notes).
+    // rsync instead treats `\` as a wildcard escape — warn, because a pattern
+    // like `a\*` silently becomes `a/*` here (different meaning).
+    if s.contains('\\') {
+        tracing::warn!(
+            pattern = %pat,
+            "backslash in filter pattern is treated as a path separator; rsync-style wildcard escaping is not supported"
+        );
+    }
     let s = s.replace('\\', "/");
+    // Character classes are outside the v1 dialect: warn loudly instead of
+    // silently treating `[` `]` as literal bytes (rsync would glob them).
+    if s.contains('[') {
+        tracing::warn!(
+            pattern = %pat,
+            "character class '[...]' is not supported; brackets match literally (use * ? ** only)"
+        );
+    }
     // Reject empty path segments like "a//b"
     for part in s.split('/') {
         if part.is_empty() {

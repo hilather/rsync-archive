@@ -382,6 +382,15 @@ fn take_walk_entry(
         Err(e) => {
             if is_skippable_walk_io(&e) {
                 stats.skipped_special += 1;
+                let sample = e
+                    .path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| walk_root.display().to_string());
+                crate::util::soft_skip_note_detail(
+                    crate::util::SoftKind::Vanished,
+                    &sample,
+                    Some(&e.to_string()),
+                );
                 debug!(
                     error = %e,
                     path = ?e.path(),
@@ -505,6 +514,11 @@ fn consider_file(
         Ok(m) => m,
         Err(e) if is_skippable_fs_io(&e) => {
             stats.skipped_special += 1;
+            crate::util::soft_skip_note_detail(
+                crate::util::SoftKind::Vanished,
+                &path.display().to_string(),
+                Some(&format!("stat: {e}")),
+            );
             debug!(
                 path = %path.display(),
                 error = %e,
@@ -612,6 +626,11 @@ fn consider_symlink(
         Ok(m) => m,
         Err(e) if is_skippable_fs_io(&e) => {
             stats.skipped_special += 1;
+            crate::util::soft_skip_note_detail(
+                crate::util::SoftKind::Vanished,
+                &path.display().to_string(),
+                Some(&format!("lstat: {e}")),
+            );
             debug!(
                 path = %path.display(),
                 error = %e,
@@ -1034,6 +1053,52 @@ mod tests {
         .expect("vanished symlink must not abort selection");
         assert!(out.is_empty());
         assert_eq!(stats.skipped_special, 1);
+    }
+
+    /// rsync parity: a symlink named explicitly as SRC is followed; members
+    /// keep the link's name (not the resolved target's).
+    #[test]
+    #[cfg(unix)]
+    fn cli_symlink_dir_source_is_followed_with_link_name() {
+        let dir = tempdir().unwrap();
+        let real = dir.path().join("realdir");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("a.txt"), b"a").unwrap();
+        let link = dir.path().join("linkdir");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let spec = SourceSpec::from_user_path(link.to_str().unwrap()).unwrap();
+        assert_eq!(spec.kind, SourceKind::Dir);
+        let (entries, _) = collect_from_sources(&[spec], &RuleSet::new()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].archive_name, "linkdir/a.txt");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cli_symlink_file_source_keeps_link_name() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target.bin");
+        fs::write(&target, b"payload").unwrap();
+        let link = dir.path().join("alias.bin");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let spec = SourceSpec::from_user_path(link.to_str().unwrap()).unwrap();
+        assert_eq!(spec.kind, SourceKind::File);
+        let (entries, _) = collect_from_sources(&[spec], &RuleSet::new()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].archive_name, "alias.bin");
+        // Content reads through the link (resolved I/O path).
+        assert_eq!(fs::read(&entries[0].abs_path).unwrap(), b"payload");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn dangling_symlink_source_errors() {
+        let dir = tempdir().unwrap();
+        let link = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("nope"), &link).unwrap();
+        assert!(SourceSpec::from_user_path(link.to_str().unwrap()).is_err());
     }
 
     #[test]

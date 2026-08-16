@@ -179,19 +179,24 @@ pub fn apply_per_file_limits(
     Ok(kept)
 }
 
-/// Rank indices newest-mtime-first, then archive_name ascending.
+/// Rank indices newest-mtime-first; ties keep regular-file bodies before
+/// symlink/hard-link members (a count cap must never evict an inode's only
+/// body while keeping its hard-link member), then archive_name ascending.
 fn rank_newest_first(entries: &[SelectedEntry]) -> Vec<usize> {
-    let mut ranked: Vec<(u64, &str, usize)> = entries
+    let mut ranked: Vec<(std::cmp::Reverse<u64>, bool, &str, usize)> = entries
         .iter()
         .enumerate()
-        .map(|(i, e)| (entry_mtime_secs(e), e.archive_name.as_str(), i))
+        .map(|(i, e)| {
+            (
+                std::cmp::Reverse(entry_mtime_secs(e)),
+                !matches!(e.kind, super::walk::MemberKind::File), // File (false) first
+                e.archive_name.as_str(),
+                i,
+            )
+        })
         .collect();
-    ranked.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.cmp(b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    ranked.into_iter().map(|(_, _, i)| i).collect()
+    ranked.sort();
+    ranked.into_iter().map(|(_, _, _, i)| i).collect()
 }
 
 /// Global `--max-total-size`: keep newest-first while sum + size ≤ limit.
@@ -220,14 +225,17 @@ pub fn apply_max_total_size(
 
     for i in order {
         let e = &entries[i];
-        let next = sum.saturating_add(e.size);
-        if next <= limit {
-            keep[i] = true;
-            sum = next;
-            outcome.kept.push(as_restriction(e));
-        } else {
-            stats.skipped_max_total_size += 1;
-            outcome.skipped.push(as_restriction(e));
+        // Overflow (absurd totals) counts as over-limit, not as fitting.
+        match sum.checked_add(e.size) {
+            Some(next) if next <= limit => {
+                keep[i] = true;
+                sum = next;
+                outcome.kept.push(as_restriction(e));
+            }
+            _ => {
+                stats.skipped_max_total_size += 1;
+                outcome.skipped.push(as_restriction(e));
+            }
         }
     }
     report.max_total_size = Some(outcome);
@@ -460,6 +468,28 @@ mod tests {
         assert_eq!(names, vec!["b.bin", "c.bin"]);
         assert_eq!(stats.skipped_max_files, 1);
         assert_eq!(report.max_files.as_ref().unwrap().skipped[0].archive_name, "a.bin");
+    }
+
+    #[test]
+    fn count_cap_keeps_file_body_over_hardlink_on_tie() {
+        // Same inode → same mtime; the hard-link name sorts first
+        // alphabetically. The body must win the cap or the inode vanishes
+        // from the archive entirely (dangling hard link dropped downstream).
+        let dir = tempdir().unwrap();
+        let mut body = entry(dir.path(), "z_orig", b"data");
+        body.mtime_unix = Some(100);
+        let mut link = entry(dir.path(), "alias", b"");
+        link.size = 0;
+        link.mtime_unix = Some(100);
+        link.kind = MemberKind::HardLink {
+            target: "z_orig".into(),
+        };
+        let mut stats = SelectionStats::default();
+        let mut report = RestrictionReport::default();
+        let kept = apply_max_files(vec![link, body], 1, &mut stats, &mut report).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].archive_name, "z_orig");
+        assert!(matches!(kept[0].kind, MemberKind::File));
     }
 
     #[test]
