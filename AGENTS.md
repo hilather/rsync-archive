@@ -173,7 +173,7 @@ Run before every commit when `src/` or `tests/` (or behavior) changed.
 | `src/select/dir_budget.rs` | `--dir-max-size` + `--dir-max-files` (both recursive); `RestrictionReport` |
 | `src/select/restrict_lists.rs` | `--file-size-from`, `--dir-max-size-from` parsers/apply |
 | `src/select/global_restrict.rs` | `--max-size`/`--min-size`/`--newer-than` + global `--max-total-size`/`--max-files` |
-| `src/pipeline/output.rs` | `*.partial` naming, `--force` check, rename commit |
+| `src/pipeline/output.rs` | unique `*.partial.<pid>.<seq>` naming + stale reclaim, `--force` check, fsync + rename commit, verify-before-commit |
 | `src/pipeline/create.rs` | **`create` selection + multi-method 7z / seekable-zstd** (partial+rename, verify) |
 | `src/archive/sevenz/lzma2_writer.rs` | `NonsolidLzma2Writer` — non-solid create packs (all methods) |
 | `src/archive/sevenz/codec.rs` | LZMA2 / Zstd / LZ4 encode; optional `liblzma` + `lz4-hc` features |
