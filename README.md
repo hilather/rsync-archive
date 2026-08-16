@@ -53,7 +53,7 @@ Built in **Rust**, tested across Ubuntu and Rocky Linux, released as distro-matc
 
 | | |
 |--|--|
-| **Version** | [v0.5.3](https://github.com/hilather/rsync-archive/releases/tag/v0.5.3) |
+| **Version** | [v0.6.0](https://github.com/hilather/rsync-archive/releases/tag/v0.6.0) |
 | **Commands** | `create` · `embed` |
 | **Default format** | Non-solid **7z** (per-file packs) |
 | **Also** | Seekable-zstd · tar.zst · tar.lz4 |
@@ -122,7 +122,7 @@ Release assets for **Ubuntu 22.04 / 24.04** and **Rocky Linux 8 / 9 / 10** (x86_
 ```bash
 # Example: Ubuntu 24.04
 curl -fsSL -o rsync-archive.tar.gz \
-  https://github.com/hilather/rsync-archive/releases/download/v0.5.3/rsync-archive-ubuntu24.04-x86_64.tar.gz
+  https://github.com/hilather/rsync-archive/releases/download/v0.6.0/rsync-archive-ubuntu24.04-x86_64.tar.gz
 tar -xzf rsync-archive.tar.gz
 ./rsync-archive --version
 # optional: install system-wide
@@ -134,7 +134,7 @@ SHA-256 sidecars are published next to every asset.
 
 ### Build from source
 
-**Requirements:** Rust **1.70+** (edition 2021)
+**Requirements:** Rust **1.85+** (locked deps include edition-2024 crates)
 
 ```bash
 git clone https://github.com/hilather/rsync-archive.git
@@ -587,8 +587,8 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) and [`docs/BACKLOG.md`](docs/BACKLOG.md) 
 
 ```bash
 # Maintainers: cut a release
-git tag -a v0.5.3 -m "v0.5.3"
-git push origin v0.5.3
+git tag -a v0.6.0 -m "v0.6.0"
+git push origin v0.6.0
 ```
 
 ---
