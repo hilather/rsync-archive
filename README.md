@@ -53,7 +53,7 @@ Built in **Rust**, tested across Ubuntu and Rocky Linux, released as distro-matc
 
 | | |
 |--|--|
-| **Version** | [v0.6.0](https://github.com/hilather/rsync-archive/releases/tag/v0.6.0) |
+| **Version** | [v0.6.1](https://github.com/hilather/rsync-archive/releases/tag/v0.6.1) |
 | **Commands** | `create` · `embed` |
 | **Default format** | Non-solid **7z** (per-file packs) |
 | **Also** | Seekable-zstd · tar.zst · tar.lz4 |
@@ -122,7 +122,7 @@ Release assets for **Ubuntu 22.04 / 24.04** and **Rocky Linux 8 / 9 / 10** (x86_
 ```bash
 # Example: Ubuntu 24.04
 curl -fsSL -o rsync-archive.tar.gz \
-  https://github.com/hilather/rsync-archive/releases/download/v0.6.0/rsync-archive-ubuntu24.04-x86_64.tar.gz
+  https://github.com/hilather/rsync-archive/releases/download/v0.6.1/rsync-archive-ubuntu24.04-x86_64.tar.gz
 tar -xzf rsync-archive.tar.gz
 ./rsync-archive --version
 # optional: install system-wide
@@ -131,6 +131,25 @@ sudo install -m755 rsync-archive /usr/local/bin/
 
 Each tarball contains a binary named **`rsync-archive`** (no OS suffix inside the archive).  
 SHA-256 sidecars are published next to every asset.
+
+### Rocky Linux RPMs
+
+Release tags `v*` attach **Rocky Linux 8 / 9 / 10** (x86_64) `.rpm` packages built on that distro (that glibc). Pick the major that matches the host — the filename carries `rocky8` / `rocky9` / `rocky10`; the NVR inside is `rsync-archive-<version>-1.x86_64` on all three. The package installs `/usr/bin/rsync-archive`.
+
+```bash
+# Example: Rocky Linux 9
+curl -fsSL -O https://github.com/hilather/rsync-archive/releases/download/v0.6.1/rsync-archive-0.6.1-1.rocky9.x86_64.rpm
+sudo dnf install ./rsync-archive-*.rocky9.x86_64.rpm
+# or: sudo rpm -i ./rsync-archive-0.6.1-1.rocky9.x86_64.rpm
+rsync-archive --version
+```
+
+On a Rocky/RHEL host with gcc + rustc:
+
+```bash
+PACKAGE_FAMILY=rpm DISTRO_LABEL=rocky9 SKIP_TARBALL=1 ./packaging/build-native-packages.sh
+sudo dnf install ./dist/rsync-archive-*.rpm
+```
 
 ### Build from source
 
@@ -556,6 +575,7 @@ src/
   util/                # size parse, soft log, auto threads
 docs/                  # design, selection, format layouts, benches
 tests/                 # CLI smoke, e2e create/embed/formats, filter parity, soft-fail
+packaging/             # nfpm Rocky 8/9/10 RPMs (packages.yml + release.yml)
 ```
 
 ### Implementation status
@@ -583,12 +603,13 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) and [`docs/BACKLOG.md`](docs/BACKLOG.md) 
 | Workflow | Trigger | What |
 |----------|---------|------|
 | **CI** | push / PR to `main` | Build on Ubuntu **22.04 / 24.04** and Rocky **8 / 9 / 10**; full `cargo test` on Ubuntu 24.04 |
-| **Release** | tag `v*` | Per-distro `.tar.gz` + `.sha256` assets |
+| **Packages** | PR touching `packaging/` / release+packages workflows / `Cargo.*` | Build + `dnf install` Rocky **8 / 9 / 10** `.rpm` artifacts (no GitHub Release) |
+| **Release** | tag `v*` | Per-distro `.tar.gz` + Rocky **8 / 9 / 10** `.rpm` + `.sha256` assets |
 
 ```bash
-# Maintainers: cut a release
-git tag -a v0.6.0 -m "v0.6.0"
-git push origin v0.6.0
+# Maintainers: cut a release (Cargo.toml version must match the tag)
+git tag -a v0.6.1 -m "v0.6.1"
+git push origin v0.6.1
 ```
 
 ---

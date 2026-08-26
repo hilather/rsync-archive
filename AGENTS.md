@@ -193,6 +193,7 @@ Run before every commit when `src/` or `tests/` (or behavior) changed.
 | `src/util/auto_threads.rs` | AC-style auto workers (tiny-file → 1) |
 | `src/util/size_parse.rs` | `500M` budget parse + admit helper |
 | `tests/` | e2e and parity (`cli_smoke`, `filter_parity`) |
+| `packaging/` | nfpm RPM build + Rocky dnf helper; PR coverage in `.github/workflows/packages.yml` |
 | `.grok/skills/keep-docs-current/` | Docs sync skill |
 | `.grok/skills/keep-tests-current/` | Regression test skill |
 

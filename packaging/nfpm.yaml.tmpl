@@ -1,0 +1,18 @@
+# Filled by packaging/build-native-packages.sh
+name: "@NAME@"
+arch: "@ARCH@"
+platform: linux
+version: "@VERSION@"
+section: utils
+priority: optional
+maintainer: "@MAINTAINER@"
+description: |
+  Create non-solid 7z archives with rsync-style selection; embed finished archives under a master store 7z.
+vendor: rsync-archive
+homepage: https://github.com/hilather/rsync-archive
+license: MIT
+contents:
+  - src: "@BIN@"
+    dst: /usr/bin/rsync-archive
+    file_info:
+      mode: 0755
