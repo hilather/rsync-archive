@@ -66,6 +66,11 @@ grep -q 'rename_rpm_with_distro' "$BUILD" \
 grep -q 'SKIP_TARBALL' "$BUILD" \
   && pass "builder supports SKIP_TARBALL" \
   || bad "builder must support SKIP_TARBALL so release tarball names stay"
+if grep -q -- '-name '\''\*.rpm'\''' "$BUILD" && grep -q 'size 0c' "$BUILD"; then
+  pass "empty-artifact check is limited to shippable globs"
+else
+  bad "empty-artifact check must only fail on *.rpm / *.tar.gz / *.sha256 (not empty rpm-requires.txt)"
+fi
 grep -q 'SKIP_TARBALL=1' "$RELEASE_YML" \
   && pass "release.yml sets SKIP_TARBALL=1" \
   || bad "release.yml must SKIP_TARBALL so existing tarball names stay"

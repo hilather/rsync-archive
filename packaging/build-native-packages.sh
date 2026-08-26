@@ -182,6 +182,11 @@ if command -v rpm >/dev/null 2>&1; then
     rpm -qpl "$RPM" | tee "$OUT_DIR/rpm-files.txt"
     grep -qx '/usr/bin/rsync-archive' "$OUT_DIR/rpm-files.txt"
     rpm -qp --requires "$RPM" | tee "$OUT_DIR/rpm-requires.txt"
+    # nfpm does not auto-scan ELF deps; empty requires is expected (and is
+    # not a GitHub Release asset). Keep a non-empty diagnostic for logs.
+    if [[ ! -s "$OUT_DIR/rpm-requires.txt" ]]; then
+        echo "(none)" | tee "$OUT_DIR/rpm-requires.txt"
+    fi
     if grep -Ei 'liblzma|lzma' "$OUT_DIR/rpm-requires.txt"; then
         echo "error: RPM must not require liblzma (default-feature portable build)" >&2
         exit 1
@@ -190,7 +195,9 @@ fi
 
 echo "==> artifacts in $OUT_DIR"
 ls -la "$OUT_DIR"
-empty="$(find "$OUT_DIR" -maxdepth 1 -type f -size 0c -print || true)"
+# GitHub Releases reject 0-byte blobs. Only shippable names are uploaded.
+empty="$(find "$OUT_DIR" -maxdepth 1 -type f -size 0c \
+    \( -name '*.rpm' -o -name '*.tar.gz' -o -name '*.sha256' \) -print || true)"
 if [[ -n "$empty" ]]; then
     echo "error: empty artifacts (GitHub will reject these):" >&2
     echo "$empty" >&2

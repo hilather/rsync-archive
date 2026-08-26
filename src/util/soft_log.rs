@@ -275,10 +275,17 @@ mod tests {
     #[test]
     fn global_note_and_reset() {
         // The log is process-global and the test harness runs multi-threaded:
-        // other tests may add notes concurrently, so assert lower bounds.
-        soft_skip_reset();
-        soft_skip_note(SoftKind::FilesFrom, "missing.txt");
-        assert!(soft_skip_total() >= 1);
+        // other tests may reset concurrently between note and assert.
+        let mut ok = false;
+        for _ in 0..16 {
+            soft_skip_reset();
+            soft_skip_note(SoftKind::FilesFrom, "missing.txt");
+            if soft_skip_total() >= 1 {
+                ok = true;
+                break;
+            }
+        }
+        assert!(ok, "soft_skip_note never became visible on the shared log");
         soft_skip_reset();
     }
 
