@@ -6,7 +6,6 @@
 //!   per skip kind with first few examples and a total count.
 //! - Truncation/pad is a soft content warning (same sampling rules).
 
-use std::cell::RefCell;
 use std::fmt::Write as _;
 use tracing::debug;
 
@@ -101,7 +100,11 @@ fn compact_sample(s: &str) -> String {
     }
 }
 
-/// Aggregator for soft skips during one create (thread-local for writer convenience).
+/// Aggregator for soft skips during one create.
+///
+/// Shared process-wide behind a mutex (not thread-local): parallel 7z encode
+/// workers record notes from worker threads, and those samples must reach the
+/// end-of-create stderr summary on the main thread.
 #[derive(Debug, Default, Clone)]
 pub struct SoftSkipLog {
     vanished: Bucket,
@@ -175,8 +178,15 @@ impl SoftSkipLog {
     }
 }
 
-thread_local! {
-    static TLS_LOG: RefCell<SoftSkipLog> = RefCell::new(SoftSkipLog::default());
+/// Process-wide aggregator (see [`SoftSkipLog`] docs). Notes are rare (one per
+/// soft-skipped/padded member), so a single mutex is ample.
+static LOG: std::sync::OnceLock<std::sync::Mutex<SoftSkipLog>> = std::sync::OnceLock::new();
+
+fn with_log(f: impl FnOnce(&mut SoftSkipLog)) {
+    let m = LOG.get_or_init(|| std::sync::Mutex::new(SoftSkipLog::default()));
+    // Poisoning can only come from a panic while noting; keep reporting.
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut g);
 }
 
 /// Record a soft skip: **debug** detail + sample for end-of-create summary.
@@ -192,18 +202,17 @@ pub fn soft_skip_note_detail(kind: SoftKind, sample: &str, detail: Option<&str>)
         Some(d) => debug!(kind = kind.label(), sample, detail = d, "soft-skip"),
         None => debug!(kind = kind.label(), sample, "soft-skip"),
     }
-    TLS_LOG.with(|cell| cell.borrow_mut().note(kind, sample));
+    with_log(|log| log.note(kind, sample));
 }
 
-/// Clear TLS aggregator (start of create).
+/// Clear the aggregator (start of create).
 pub fn soft_skip_reset() {
-    TLS_LOG.with(|cell| cell.borrow_mut().clear());
+    with_log(|log| log.clear());
 }
 
 /// Print compact soft-skip lines to stderr and clear the aggregator.
 pub fn soft_skip_flush_stderr() {
-    TLS_LOG.with(|cell| {
-        let mut log = cell.borrow_mut();
+    with_log(|log| {
         log.eprint_compact();
         log.clear();
     });
@@ -212,7 +221,9 @@ pub fn soft_skip_flush_stderr() {
 /// Snapshot total soft events (for tests).
 #[cfg(test)]
 pub fn soft_skip_total() -> u64 {
-    TLS_LOG.with(|cell| cell.borrow().total())
+    let mut total = 0;
+    with_log(|log| total = log.total());
+    total
 }
 
 #[cfg(test)]
@@ -262,11 +273,32 @@ mod tests {
     }
 
     #[test]
-    fn tls_note_and_reset() {
+    fn global_note_and_reset() {
+        // The log is process-global and the test harness runs multi-threaded:
+        // other tests may add notes concurrently, so assert lower bounds.
         soft_skip_reset();
         soft_skip_note(SoftKind::FilesFrom, "missing.txt");
-        assert_eq!(soft_skip_total(), 1);
+        assert!(soft_skip_total() >= 1);
         soft_skip_reset();
-        assert_eq!(soft_skip_total(), 0);
+    }
+
+    #[test]
+    fn notes_from_worker_threads_are_aggregated() {
+        // Regression: with thread-local logs, encode-worker notes never reached
+        // the main-thread flush. Other tests may concurrently reset/flush the
+        // shared log, so retry instead of asserting a single attempt.
+        let mut ok = false;
+        for _ in 0..16 {
+            soft_skip_reset();
+            std::thread::spawn(|| soft_skip_note(SoftKind::Vanished, "worker-thread-sample"))
+                .join()
+                .unwrap();
+            if soft_skip_total() >= 1 {
+                ok = true;
+                break;
+            }
+        }
+        assert!(ok, "worker-thread soft notes never reached the shared log");
+        soft_skip_reset();
     }
 }

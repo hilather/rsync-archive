@@ -64,6 +64,7 @@ fn create_help_shows_key_flags() {
         .stdout(predicate::str::contains("--method"))
         .stdout(predicate::str::contains("--format"))
         .stdout(predicate::str::contains("--allow-empty"))
+        .stdout(predicate::str::contains("--strict"))
         .stdout(predicate::str::contains("--files-from-skip-missing"))
         .stdout(predicate::str::contains("seekable-zstd"))
         .stdout(predicate::str::contains("tar-zstd"))
@@ -84,6 +85,18 @@ fn embed_help_shows_key_flags() {
         .stdout(predicate::str::contains("--require-7z"))
         .stdout(predicate::str::contains("--allow-any"))
         .stdout(predicate::str::contains("Examples:"));
+}
+
+#[test]
+fn short_help_lists_strict_flag() {
+    // -h must surface --strict (degraded-archive exit status) with a
+    // one-line description.
+    bin()
+        .args(["create", "-h"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--strict"))
+        .stdout(predicate::str::contains("vanished").or(predicate::str::contains("padded")));
 }
 
 #[test]
@@ -272,6 +285,7 @@ fn create_validate_unit_rejects_both_modes() {
         newer_than: None,
         verify: false,
         allow_empty: false,
+        strict: false,
         sources: vec!["src".into()],
     };
     assert!(args.validate().is_err());
@@ -313,6 +327,7 @@ fn create_validate_unit_accepts_sources_only() {
         newer_than: None,
         verify: false,
         allow_empty: false,
+        strict: false,
         sources: vec!["src".into()],
     };
     assert!(args.validate().is_ok());

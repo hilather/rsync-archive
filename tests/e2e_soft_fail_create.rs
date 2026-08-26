@@ -64,6 +64,7 @@ fn create_args(output: PathBuf, src: &Path, format: Option<OutputFormat>) -> Cre
         newer_than: None,
         verify: false,
         allow_empty: false,
+        strict: false,
         sources: vec![format!("{}/", src.display())],
     }
 }
@@ -516,6 +517,71 @@ fn allow_empty_cli_partial_success_writes_output() {
         "allow-empty + partial success must still produce -o"
     );
     assert_has_keep_only("7z", &out);
+
+    let mut perms = fs::metadata(&secret).unwrap().permissions();
+    perms.set_mode(0o644);
+    let _ = fs::set_permissions(&secret, perms);
+}
+
+// --- --strict: degraded archives (vanished member) exit 1 but are written ---
+
+#[cfg(unix)]
+#[test]
+fn strict_exits_nonzero_but_keeps_archive_on_vanish() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if is_root() {
+        eprintln!("skip strict test: running as root");
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("tree");
+    make_two_file_tree(&root);
+    let secret = root.join("gone.txt");
+    let mut perms = fs::metadata(&secret).unwrap().permissions();
+    perms.set_mode(0o000);
+    fs::set_permissions(&secret, perms).unwrap();
+
+    // Default: archive written, exit 0.
+    let out = dir.path().join("default.7z");
+    bin()
+        .args([
+            "create",
+            "-o",
+            out.to_str().unwrap(),
+            "--level",
+            "1",
+            "--threads",
+            "1",
+            &format!("{}/", root.display()),
+        ])
+        .assert()
+        .success();
+    assert!(out.exists());
+
+    // --strict: archive still written, but exit 1 with a strict message.
+    let out_strict = dir.path().join("strict.7z");
+    bin()
+        .args([
+            "create",
+            "-o",
+            out_strict.to_str().unwrap(),
+            "--level",
+            "1",
+            "--threads",
+            "1",
+            "--strict",
+            &format!("{}/", root.display()),
+        ])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("strict"));
+    assert!(
+        out_strict.exists(),
+        "strict still writes the (degraded) archive"
+    );
+    assert_has_keep_only("7z", &out_strict);
 
     let mut perms = fs::metadata(&secret).unwrap().permissions();
     perms.set_mode(0o644);

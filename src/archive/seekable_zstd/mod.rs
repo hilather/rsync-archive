@@ -87,8 +87,15 @@ pub fn write_seekable_zstd(
         return Err(Error::EmptyArchive);
     }
 
-    let file = File::create(path).map_err(|e| {
-        Error::Archive(format!("create seekable-zstd {}: {e}", path.display()))
+    let file = File::create_new(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            Error::Archive(format!(
+                "partial {} already exists (another run in progress?)",
+                path.display()
+            ))
+        } else {
+            Error::Archive(format!("create seekable-zstd {}: {e}", path.display()))
+        }
     })?;
 
     let opts = EncodeOptions::new()
@@ -141,7 +148,9 @@ pub fn write_seekable_zstd(
             .ok_or_else(|| Error::Archive("uncompressed offset overflow".into()))?;
 
         if let Some(ref mut f) = body {
-            stream_reader_exact_or_pad(&mut encoder, f, data_len, &e.abs_path)?;
+            if stream_reader_exact_or_pad(&mut encoder, f, data_len, &e.abs_path)? {
+                stats.padded += 1;
+            }
         }
 
         index_entries.push(MemberIndexEntry {
@@ -213,12 +222,16 @@ fn write_all_encoded<W: Write>(encoder: &mut Encoder<'_, W>, mut data: &[u8]) ->
 
 /// Stream exactly `declared_len` bytes. Cap at that length (ignore growth).
 /// Early EOF or skippable mid-read: pad zeros for the remainder and warn.
+///
+/// Returns `Ok(true)` when the member is not byte-exact versus the source as
+/// read (padded after early EOF / mid-read error, or tail truncated after the
+/// file grew past its committed size).
 fn stream_reader_exact_or_pad<W: Write, R: Read>(
     encoder: &mut Encoder<'_, W>,
     f: &mut R,
     declared_len: u64,
     path: &Path,
-) -> Result<()> {
+) -> Result<bool> {
     let mut buf = vec![0u8; 128 * 1024];
     let mut remaining = declared_len;
     while remaining > 0 {
@@ -232,17 +245,17 @@ fn stream_reader_exact_or_pad<W: Write, R: Read>(
                     Some(&format!("eof got={got}/{declared_len}")),
                 );
                 write_zeros_encoded(encoder, remaining)?;
-                return Ok(());
+                return Ok(true);
             }
             Ok(n) => n,
-            Err(e) if crate::util::is_skippable_fs_io(&e) => {
+            Err(e) if crate::util::is_droppable_read_io(&e) => {
                 crate::util::soft_skip_note_detail(
                     crate::util::SoftKind::Padded,
                     &path.display().to_string(),
                     Some(&format!("io rem={remaining}: {e}")),
                 );
                 write_zeros_encoded(encoder, remaining)?;
-                return Ok(());
+                return Ok(true);
             }
             Err(e) => {
                 return Err(Error::Archive(format!(
@@ -254,7 +267,7 @@ fn stream_reader_exact_or_pad<W: Write, R: Read>(
         write_all_encoded(encoder, &buf[..n])?;
         remaining -= n as u64;
     }
-    Ok(())
+    Ok(crate::util::tail_changed_after_declared(f, path))
 }
 
 fn write_zeros_encoded<W: Write>(encoder: &mut Encoder<'_, W>, mut n: u64) -> Result<()> {
@@ -434,6 +447,14 @@ fn parse_index(buf: &[u8]) -> Result<MemberIndex> {
         )));
     }
     let count = u64::from_le_bytes(buf[12..20].try_into().unwrap());
+    // Guard against corrupt/huge counts before pre-allocating: each member is
+    // at least name_len(8) + 16 bytes of fixed fields.
+    let max_possible = (buf.len().saturating_sub(20)) / 24;
+    if count > max_possible as u64 {
+        return Err(Error::Archive(format!(
+            "seekable-zstd: member count {count} exceeds index capacity"
+        )));
+    }
     let mut pos = 20usize;
     let mut members = Vec::with_capacity(count as usize);
     for i in 0..count {
@@ -496,6 +517,18 @@ fn read_exact_decoder<S: zeekstd::Seekable>(
 
 #[cfg(test)]
 mod tests {
+    /// Corrupt index with absurd member count errors instead of pre-allocating.
+    #[test]
+    fn parse_index_rejects_absurd_count() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(INDEX_MAGIC);
+        buf.extend_from_slice(&INDEX_VERSION.to_le_bytes());
+        buf.extend_from_slice(&u64::MAX.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 32]);
+        let err = parse_index(&buf).unwrap_err();
+        assert!(format!("{err}").contains("count"), "{err}");
+    }
+
     use super::*;
     use std::fs;
     use tempfile::tempdir;

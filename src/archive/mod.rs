@@ -11,10 +11,14 @@ pub mod tar_zstd;
 /// `members_written` counts selected content members that were archived
 /// (files / symlinks / hard links). Parent directory stubs on tar formats are
 /// not counted here. `skipped_vanished` is soft-skipped at open/encode.
+/// `padded` counts members whose content was completed with zeros after an
+/// early EOF / skippable mid-read, or truncated because the file grew after
+/// its size was committed (tar/seekable policy; 7z soft-skips instead).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CreateWriteStats {
     pub members_written: u64,
     pub skipped_vanished: u64,
+    pub padded: u64,
 }
 
 pub use seekable_zstd::{

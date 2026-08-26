@@ -305,7 +305,7 @@ pub fn normalize_budget_prefix(path: &str) -> Result<String> {
 pub struct DirFileLimit {
     /// Archive-relative directory prefix (no trailing `/`).
     pub prefix: String,
-    /// Max number of **direct child** files kept under this directory.
+    /// Max number of members kept under this directory **tree** (recursive).
     pub max_count: u64,
 }
 
@@ -455,6 +455,24 @@ fn file_mtime_secs(path: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// Selection-time mtime (walk capture), falling back to a fresh stat. Keeps
+/// ranking consistent with the global caps (`entry_mtime_secs`) and stable
+/// under mid-run mtime changes.
+fn entry_mtime_secs(e: &SelectedEntry) -> u64 {
+    e.mtime_unix.unwrap_or_else(|| file_mtime_secs(&e.abs_path))
+}
+
+/// Rank newest-mtime first; ties break with regular-file bodies before
+/// symlink/hard-link members (a count cap must never evict an inode's body
+/// while keeping its hard-link member), then `archive_name` ascending.
+fn rank_key(e: &SelectedEntry) -> (std::cmp::Reverse<u64>, bool, &str) {
+    (
+        std::cmp::Reverse(entry_mtime_secs(e)),
+        !matches!(e.kind, super::walk::MemberKind::File), // File (false) first
+        e.archive_name.as_str(),
+    )
+}
+
 /// Apply directory size budgets to a post-filter selection list.
 ///
 /// Files not under any budgeted directory pass through. Per budget group, newest
@@ -494,19 +512,12 @@ pub fn apply_dir_budgets(
             continue;
         }
         let budget = &budgets[g];
-        // Sort candidates: mtime desc, archive_name asc.
-        let mut ranked: Vec<(u64, &str, usize)> = indices
-            .iter()
-            .map(|&i| {
-                let e = &entries[i];
-                let mtime = file_mtime_secs(&e.abs_path);
-                (mtime, e.archive_name.as_str(), i)
-            })
-            .collect();
-        ranked.sort_by(|a, b| {
-            b.0.cmp(&a.0) // mtime desc
-                .then_with(|| a.1.cmp(b.1)) // name asc
-                .then_with(|| a.2.cmp(&b.2))
+        // Sort candidates: mtime desc, File bodies before links, name asc.
+        let mut ranked: Vec<usize> = indices.clone();
+        ranked.sort_by(|&a, &b| {
+            rank_key(&entries[a])
+                .cmp(&rank_key(&entries[b]))
+                .then_with(|| a.cmp(&b))
         });
 
         let mut sum = 0u64;
@@ -516,22 +527,25 @@ pub fn apply_dir_budgets(
             kept: Vec::new(),
             skipped: Vec::new(),
         };
-        for &(_mtime, _name, i) in &ranked {
+        for &i in &ranked {
             let e = &entries[i];
-            let next = sum.saturating_add(e.size);
-            if next <= budget.limit {
-                keep[i] = true;
-                sum = next;
-                outcome.kept.push(RestrictionFile {
-                    archive_name: e.archive_name.clone(),
-                    size: e.size,
-                });
-            } else {
-                stats.skipped_dir_budget += 1;
-                outcome.skipped.push(RestrictionFile {
-                    archive_name: e.archive_name.clone(),
-                    size: e.size,
-                });
+            // Overflow (absurd totals) counts as over-limit, not as fitting.
+            match sum.checked_add(e.size) {
+                Some(next) if next <= budget.limit => {
+                    keep[i] = true;
+                    sum = next;
+                    outcome.kept.push(RestrictionFile {
+                        archive_name: e.archive_name.clone(),
+                        size: e.size,
+                    });
+                }
+                _ => {
+                    stats.skipped_dir_budget += 1;
+                    outcome.skipped.push(RestrictionFile {
+                        archive_name: e.archive_name.clone(),
+                        size: e.size,
+                    });
+                }
             }
         }
         report.size_budgets.push(outcome);
@@ -593,18 +607,13 @@ pub fn apply_dir_file_limits(
             continue;
         }
         let limit = &limits[g];
-        let mut ranked: Vec<(u64, &str, usize)> = indices
-            .iter()
-            .map(|&i| {
-                let e = &entries[i];
-                let mtime = file_mtime_secs(&e.abs_path);
-                (mtime, e.archive_name.as_str(), i)
-            })
-            .collect();
-        ranked.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| a.1.cmp(b.1))
-                .then_with(|| a.2.cmp(&b.2))
+        // mtime desc; File bodies before link members on ties (a cap must not
+        // keep a hard-link member while evicting its body); name asc.
+        let mut ranked: Vec<usize> = indices.clone();
+        ranked.sort_by(|&a, &b| {
+            rank_key(&entries[a])
+                .cmp(&rank_key(&entries[b]))
+                .then_with(|| a.cmp(&b))
         });
 
         let mut kept_count = 0u64;
@@ -614,7 +623,7 @@ pub fn apply_dir_file_limits(
             kept: Vec::new(),
             skipped: Vec::new(),
         };
-        for &(_mtime, _name, i) in &ranked {
+        for &i in &ranked {
             let e = &entries[i];
             if kept_count < limit.max_count {
                 keep[i] = true;
@@ -860,6 +869,32 @@ mod tests {
         assert!(parse_dir_max_files_arg("logs/=-1").is_err());
         assert!(parse_dir_max_files_arg("logs/=1.5").is_err());
         assert!(parse_dir_max_files_arg("../x=1").is_err());
+    }
+
+    /// Count-cap tie-break: a hard-link member must not evict its own body
+    /// (same inode ⇒ same mtime; link name sorts first alphabetically here).
+    #[test]
+    fn dir_file_limit_keeps_body_over_hardlink_on_tie() {
+        let dir = tempdir().unwrap();
+        let mut body = entry(dir.path(), "logs/z_orig", b"data");
+        body.mtime_unix = Some(100);
+        let mut link = entry(dir.path(), "logs/alias", b"");
+        link.size = 0;
+        link.mtime_unix = Some(100);
+        link.kind = MemberKind::HardLink {
+            target: "logs/z_orig".into(),
+        };
+        let limits = vec![DirFileLimit {
+            prefix: "logs".into(),
+            max_count: 1,
+        }];
+        let mut stats = SelectionStats::default();
+        let mut report = RestrictionReport::default();
+        let kept = apply_dir_file_limits(vec![link, body], &limits, &mut stats, &mut report)
+            .unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].archive_name, "logs/z_orig");
+        assert!(matches!(kept[0].kind, MemberKind::File));
     }
 
     #[test]

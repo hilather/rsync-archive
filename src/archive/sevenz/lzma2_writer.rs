@@ -44,10 +44,16 @@ impl NonsolidLzma2Writer {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        if path.exists() {
-            std::fs::remove_file(path)?;
-        }
-        let file = File::create(path)?;
+        let file = File::create_new(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                Error::Archive(format!(
+                    "partial {} already exists (another run in progress?); remove it or use --force after it finishes",
+                    path.display()
+                ))
+            } else {
+                Error::Io(e)
+            }
+        })?;
         let mut file = BufWriter::with_capacity(1024 * 1024, file);
         file.write_all(&[0u8; SIG_HEADER_SIZE as usize])?;
         Ok(Self {
@@ -84,11 +90,19 @@ impl NonsolidLzma2Writer {
             Err(e) => return Err(e),
         };
 
-        if entry.size == 0 {
-            let mut hf = HeaderFile::empty_file(entry.archive_name.clone());
-            hf.mtime = mtime;
-            self.files.push(hf);
-            return Ok(true);
+        // Effective size: selection-time size, except a file selected as empty
+        // that has since grown past 0 — archive its real current content
+        // instead of a wrongly-empty member (mirrors the parallel encode path).
+        let mut size = entry.size;
+        if size == 0 {
+            let cur = input.metadata().map(|m| m.len()).unwrap_or(0);
+            if cur == 0 {
+                let mut hf = HeaderFile::empty_file(entry.archive_name.clone());
+                hf.mtime = mtime;
+                self.files.push(hf);
+                return Ok(true);
+            }
+            size = cur;
         }
 
         let zstd_w = if self.method == CompressMethod::Zstd {
@@ -99,7 +113,7 @@ impl NonsolidLzma2Writer {
 
         self.push_opened_reader(
             &entry.archive_name,
-            entry.size,
+            size,
             &mut input,
             &entry.abs_path,
             mtime,
@@ -136,7 +150,13 @@ impl NonsolidLzma2Writer {
 
         match compress_result {
             Ok((props, content_crc, unpack_size, pack_crc, pack_size)) => {
-                if unpack_size == 0 && pack_size == 0 {
+                if unpack_size == 0 {
+                    // Shrank to zero after selection (or genuinely empty):
+                    // canonical empty-file member. Codecs may emit a small
+                    // end-marker pack for empty input (e.g. LZMA2 writes a
+                    // 0x00 byte) — roll those bytes back so the member uses
+                    // the EmptyStream representation instead.
+                    self.rollback_pack(pack_start)?;
                     let mut hf = HeaderFile::empty_file(archive_name.to_string());
                     hf.mtime = mtime;
                     self.files.push(hf);
@@ -224,7 +244,9 @@ impl NonsolidLzma2Writer {
         compressed: CompressedPack,
         mtime: Option<u64>,
     ) -> Result<()> {
-        if compressed.uncompressed_size == 0 && compressed.data.is_empty() {
+        // Canonical empty member: no pack stream, regardless of whether the
+        // caller supplied codec end-marker bytes for empty input.
+        if compressed.uncompressed_size == 0 {
             let mut hf = HeaderFile::empty_file(name);
             hf.mtime = mtime;
             self.files.push(hf);
@@ -457,6 +479,24 @@ mod tests {
         assert!(!names.iter().any(|n| n.contains("empty")));
     }
 
+    /// Selected as empty (size 0 at walk) but grew before encode: archive the
+    /// real current content, not a wrongly-empty member.
+    #[test]
+    fn grown_from_zero_archives_current_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("grown.log");
+        fs::write(&f, b"").unwrap();
+        let out = dir.path().join("g.7z");
+        let mut w = NonsolidLzma2Writer::create(&out, 1).unwrap();
+        // Entry captured while the file was empty…
+        let e = entry_for(&f, "grown.log", 0);
+        // …then content arrived before encode.
+        fs::write(&f, b"late-bytes").unwrap();
+        assert!(w.push_entry(&e).unwrap());
+        w.finish().unwrap();
+        assert_eq!(extract(&out, "grown.log"), b"late-bytes");
+    }
+
     /// Zero-byte file that still exists is archived as empty.
     #[test]
     fn zero_byte_present_writes_empty_member() {
@@ -553,6 +593,43 @@ mod tests {
             .map(|e| e.name().to_string())
             .collect();
         assert_eq!(names, vec!["a.txt".to_string(), "c.txt".to_string()]);
+    }
+
+    /// Shrink-to-zero between selection and encode: canonical EmptyStream
+    /// member (codec end-marker pack bytes rolled back), not a 1-byte pack.
+    #[test]
+    fn shrink_to_zero_records_empty_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("keep.txt");
+        fs::write(&keep, b"keep").unwrap();
+        let out = dir.path().join("z.7z");
+        let mut w = NonsolidLzma2Writer::create(&out, 1).unwrap();
+        let empty_read: &[u8] = b"";
+        let fake = dir.path().join("shrank.bin");
+        // Declared size 4096 (at selection), reader is already at EOF.
+        assert!(w
+            .push_opened_reader("shrank.bin", 4096, &mut &empty_read[..], &fake, None, 0)
+            .unwrap());
+        assert!(w.push_entry(&entry_for(&keep, "keep.txt", 4)).unwrap());
+        w.finish().unwrap();
+
+        let mut reader = ArchiveReader::open(&out, Password::empty()).unwrap();
+        assert_eq!(reader.read_file("shrank.bin").unwrap(), b"");
+        assert_eq!(reader.read_file("keep.txt").unwrap(), b"keep");
+        // Only keep.txt has a pack stream; shrank.bin is an empty-flag member.
+        assert_eq!(reader.archive().pack_sizes().len(), 1);
+    }
+
+    /// A live partial is never silently truncated by a second writer.
+    #[test]
+    fn create_new_refuses_existing_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("busy.7z");
+        let _w = NonsolidLzma2Writer::create(&out, 1).unwrap();
+        match NonsolidLzma2Writer::create(&out, 1) {
+            Err(e) => assert!(matches!(e, Error::Archive(_)), "{e:?}"),
+            Ok(_) => panic!("second create on a live partial must fail"),
+        }
     }
 
     /// T3: mid-read PermissionDenied also soft-skips with rollback.

@@ -44,6 +44,13 @@ pub fn parse_byte_size(s: &str) -> Result<u64> {
     if num_str.is_empty() {
         return Err(Error::Message(format!("missing number in size '{s}'")));
     }
+    // Exact path for integer values (no f64 rounding above 2^53); fractional
+    // forms like `1.5M` fall back to f64.
+    if let Ok(n) = num_str.parse::<u64>() {
+        return n
+            .checked_mul(mult)
+            .ok_or_else(|| Error::Message(format!("size too large: '{s}'")));
+    }
     let n: f64 = num_str
         .parse()
         .map_err(|_| Error::Message(format!("invalid size number in '{s}'")))?;

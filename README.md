@@ -53,13 +53,13 @@ Built in **Rust**, tested across Ubuntu and Rocky Linux, released as distro-matc
 
 | | |
 |--|--|
-| **Version** | [v0.5.3](https://github.com/hilather/rsync-archive/releases/tag/v0.5.3) |
+| **Version** | [v0.6.0](https://github.com/hilather/rsync-archive/releases/tag/v0.6.0) |
 | **Commands** | `create` · `embed` |
 | **Default format** | Non-solid **7z** (per-file packs) |
 | **Also** | Seekable-zstd · tar.zst · tar.lz4 |
 | **Codecs (7z)** | LZMA2 · Zstd · LZ4 |
 | **Selection** | rsync filters + dir/global size & count budgets |
-| **Safety** | Atomic `OUT.partial` → rename · soft-skip live-tree races |
+| **Safety** | Unique `OUT.partial.<pid>` → fsync → atomic rename · soft-skip live-tree races · verify-before-commit |
 | **License** | MIT |
 
 ---
@@ -77,9 +77,10 @@ Built in **Rust**, tested across Ubuntu and Rocky Linux, released as distro-matc
 | **Restriction lists** | `--file-size-from`, `--dir-max-size-from`, `--dir-max-files-from` (rsync-like line syntax) |
 | **Dry-run** | `-n` lists selected archive paths without writing |
 | **Parallel encode (7z)** | Worker pool, ordered write, `--threads`, `--encode-concurrency`, `--encode-size-budget` (default **500M**) |
-| **Live-tree resilience** | Soft-skip vanished/unreadable members; 7z pack rollback; tar/seekable zero-pad + warn |
-| **Verify** | `--verify` post-write integrity (format-specific) |
-| **Safe output** | Refuse overwrite without `--force`; write via `.partial` then rename |
+| **Live-tree resilience** | Soft-skip vanished/unreadable members; 7z pack rollback; tar/seekable zero-pad + warn; `--strict` exit 1 on any degraded member |
+| **Verify** | `--verify` checks the finished archive **before** commit — a failed verify keeps the previous `-o` |
+| **Safe output** | Refuse overwrite without `--force`; unique `.partial.<pid>.<n>` temp + fsync + atomic rename; concurrent runs at the same `-o` never interleave (last commit wins) |
+| **Self-exclusion** | The `-o` output and its partial temps are never archived — even when they sit inside a SRC tree or CWD |
 
 ### Embed — master store without recompression
 
@@ -121,7 +122,7 @@ Release assets for **Ubuntu 22.04 / 24.04** and **Rocky Linux 8 / 9 / 10** (x86_
 ```bash
 # Example: Ubuntu 24.04
 curl -fsSL -o rsync-archive.tar.gz \
-  https://github.com/hilather/rsync-archive/releases/download/v0.5.3/rsync-archive-ubuntu24.04-x86_64.tar.gz
+  https://github.com/hilather/rsync-archive/releases/download/v0.6.0/rsync-archive-ubuntu24.04-x86_64.tar.gz
 tar -xzf rsync-archive.tar.gz
 ./rsync-archive --version
 # optional: install system-wide
@@ -133,7 +134,7 @@ SHA-256 sidecars are published next to every asset.
 
 ### Build from source
 
-**Requirements:** Rust **1.70+** (edition 2021)
+**Requirements:** Rust **1.85+** (locked deps include edition-2024 crates)
 
 ```bash
 git clone https://github.com/hilather/rsync-archive.git
@@ -296,6 +297,8 @@ Full semantics: [`docs/SELECTION.md`](docs/SELECTION.md) · rsync parity: [`docs
 | Unanchored multi-segment | End-anchored suffix (`foo/bar` matches `a/foo/bar`) |
 | `*` / `?` | One path segment |
 | `**` | Across segments; forces full-path mode |
+| `[...]` classes | **Not** in the dialect — brackets match literally; a parse-time **warning** is printed |
+| `\` in patterns | Treated as `/` (Windows-style), **not** as a wildcard escape — parse-time **warning** |
 | Filter file caps | **10 MiB** or **1,000,000** lines per file |
 
 ### Rule build order (`create`)
@@ -312,6 +315,14 @@ Clap stores each flag type in its own list — heterogeneous flags are **not** i
 ```
 
 Prefer **`--filter-from`** or repeated **`--filter`** for rsync-like ordered mixes.
+
+> **Prune note (differs from rsync):** rsync never scans an excluded directory, so an
+> include for a path *under* it (`+ skipme/keep.txt` before `- skipme/`) finds nothing.
+> rsync-archive conservatively keeps walking when an include *could* match below, so that
+> include **does** take effect. The selected set diverges from rsync only when an include
+> rule **precedes** the excluding rule and targets a path under the excluded tree; when the
+> exclude comes first, first-match still drops those paths (identical to rsync).
+> See [`docs/RSYNC_PARITY.md`](docs/RSYNC_PARITY.md) (P2-5).
 
 ```bash
 # Include-only idiom (batch order works)
@@ -338,9 +349,11 @@ exclude pattern
 |--------|----------|
 | `SRC` without trailing `/` | Archive paths include the directory name (`photos` → `photos/a.jpg`) |
 | `SRC/` with trailing `/` | Strips the directory name (`photos/` → `a.jpg`) |
+| `SRC` as a symlink | **Followed** (rsync arg behavior); members keep the link's name |
 | `--files-from` | Exclusive of `SRC...`; relative lines keep path; absolute lines use basename |
 | `--files-from-skip-missing` | Soft-skip missing list lines (default: hard-fail) |
-| `--include-cwd` | Pack CWD at archive root; **ignores** rsync filters; skips `-o` / `.partial` |
+| `--include-cwd` | Pack CWD at archive root; **ignores** rsync filters |
+| Output self-exclusion | The `-o` file and its `.partial` temps are excluded from **every** source (SRC walks, `--files-from`, `--include-cwd`) |
 | Multi-SRC missing roots | ≥2 roots (or SRC + `--include-cwd`): soft-skip missing root; single missing SRC hard-fails |
 
 ### Selection pipeline
@@ -389,7 +402,9 @@ cache/ files=50
 | Hard link (Unix) | Stored as hard link (size 0) | First body only |
 | Special (fifo/device/…) | Skipped | Skipped |
 
-**Encode soft-skip:** members that vanish between selection and open are omitted (counted as vanished). 7z rolls back partial packs; tar/seekable re-stat after open and zero-pad short mid-reads with a warning. If **all** members soft-skip, create errors unless **`--allow-empty`**.
+**Encode soft-skip:** members that vanish between selection and open are omitted (counted as vanished); a source-side EIO mid-read drops just that member instead of aborting the run. 7z rolls back partial packs; tar/seekable re-stat after open and zero-pad short mid-reads with a warning (counted as **padded**). A file that grows past 0 after being selected as empty is archived with its real current content; a file that grows *during* a tar/seekable read is truncated at the committed size and noted as padded. If **all** members soft-skip, create errors unless **`--allow-empty`**.
+
+**`--strict`:** the archive is still written, but create exits **1** when any selected member vanished or was padded at encode (rsync exit-23 style) — automation can distinguish a complete archive from a degraded one.
 
 ---
 
@@ -420,8 +435,9 @@ rsync-archive create -o OUT [OPTIONS] [SRC...]
 | `--format` / `--output-format` | infer / `7z` | `7z` · `seekable-zstd` · `tar-zstd` · `tar-lz4` |
 | `-n`, `--dry-run` | off | List selection only; no write |
 | `--force` | off | Overwrite existing `-o` |
-| `--verify` | off | Post-write integrity check |
+| `--verify` | off | Verify finished archive **before** commit (failed verify keeps previous `-o`) |
 | `--allow-empty` | off | Empty / all-vanished → exit 0, no `-o` |
+| `--strict` | off | Archive still written, but exit 1 if any member vanished or was padded at encode |
 | `--level` | `5` | Compression level **0–9** |
 | `--method` | `lzma2` | **7z only:** `lzma2` · `zstd` · `lz4` |
 | `--threads` | auto | **7z only:** encode workers (many tiny files → 1, else CPUs) |
@@ -435,7 +451,7 @@ rsync-archive create -o OUT [OPTIONS] [SRC...]
 | `SRC...` | — | Source paths (required unless `--files-from` or `--include-cwd`) |
 | `--files-from` | — | Master collect list (exclusive of `SRC...`) |
 | `--files-from-skip-missing` | off | Soft-skip missing/unreadable list lines |
-| `--include-cwd` | off | Pack CWD at archive root; skip `-o` / `.partial` |
+| `--include-cwd` | off | Pack CWD at archive root; ignores rsync filters |
 
 #### Filters
 
@@ -536,7 +552,7 @@ src/
   pipeline/
     create.rs          # selection + multi-format write
     embed.rs           # store outer embed
-    output.rs          # partial path, --force, atomic rename
+    output.rs          # unique partial temps, --force, fsync + atomic rename, verify-before-commit
   util/                # size parse, soft log, auto threads
 docs/                  # design, selection, format layouts, benches
 tests/                 # CLI smoke, e2e create/embed/formats, filter parity, soft-fail
@@ -571,8 +587,8 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) and [`docs/BACKLOG.md`](docs/BACKLOG.md) 
 
 ```bash
 # Maintainers: cut a release
-git tag -a v0.5.3 -m "v0.5.3"
-git push origin v0.5.3
+git tag -a v0.6.0 -m "v0.6.0"
+git push origin v0.6.0
 ```
 
 ---

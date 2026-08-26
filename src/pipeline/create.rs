@@ -17,7 +17,8 @@ use crate::archive::{
 use crate::cli::{CreateArgs, OutputFormat};
 use crate::error::{Error, Result};
 use crate::pipeline::output::{
-    cleanup_partial, commit_output, partial_path_for, prepare_output,
+    cleanup_partial, commit_output, prepare_output, verify_and_commit, OutputArtifactFilter,
+    OutputPaths,
 };
 use crate::select::dir_budget::{
     apply_dir_budgets, apply_dir_file_limits, collect_dir_budgets, collect_dir_file_limits,
@@ -39,7 +40,7 @@ use crate::util::{
     soft_skip_note_detail, soft_skip_reset, SoftKind,
 };
 use std::collections::{BTreeMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
@@ -132,8 +133,28 @@ pub fn build_selection(
 
     if args.include_cwd {
         // CWD pack ignores rsync filters (see collect_include_cwd).
-        let (cwd_entries, cwd_stats) = collect_include_cwd(&args.output)?;
+        let (cwd_entries, cwd_stats) = collect_include_cwd()?;
         merge_selection(&mut entries, &mut stats, cwd_entries, cwd_stats)?;
+    }
+
+    // Never archive our own output or its in-progress partial temps, whatever
+    // the source (SRC walk, --files-from, or --include-cwd). Without this, a
+    // `-o` inside a source tree silently embeds the previous archive (and a
+    // stale partial would be selected and then soft-skipped as "vanished").
+    {
+        let artifacts = OutputArtifactFilter::new(&args.output);
+        let before = entries.len();
+        entries.retain(|e| !artifacts.is_artifact(&e.abs_path));
+        let dropped = before.saturating_sub(entries.len());
+        if dropped > 0 {
+            stats.skipped_excluded = stats.skipped_excluded.saturating_add(dropped as u64);
+            stats.selected = entries.len() as u64;
+            debug!(
+                dropped,
+                output = %args.output.display(),
+                "excluded output/partial artifacts from selection"
+            );
+        }
     }
 
     let mut report = RestrictionReport::default();
@@ -185,9 +206,10 @@ pub fn build_selection(
 ///
 /// **Does not apply rsync include/exclude filters.** Filters are for SRC /
 /// `--files-from` selection; `--include-cwd` means “pack everything under CWD
-/// at archive root” (minus the create `-o` and its `.partial` temp). Otherwise
-/// a common filter file ending in `- *` would drop all CWD root files.
-fn collect_include_cwd(output: &Path) -> Result<(Vec<SelectedEntry>, SelectionStats)> {
+/// at archive root”. Otherwise a common filter file ending in `- *` would drop
+/// all CWD root files. The create `-o` and its partial temps are excluded
+/// centrally in [`build_selection`] (all sources, not just CWD).
+fn collect_include_cwd() -> Result<(Vec<SelectedEntry>, SelectionStats)> {
     let cwd = std::env::current_dir().map_err(|e| {
         Error::Selection(format!("cwd for --include-cwd: {e}"))
     })?;
@@ -198,49 +220,7 @@ fn collect_include_cwd(output: &Path) -> Result<(Vec<SelectedEntry>, SelectionSt
         kind: crate::select::SourceKind::Dir,
     };
     // Empty rules → default include (see SELECTION.md).
-    let (entries, mut stats) = collect_from_sources(&[spec], &RuleSet::new())?;
-    let skip = output_artifact_paths(output);
-    let before = entries.len();
-    let filtered: Vec<SelectedEntry> = entries
-        .into_iter()
-        .filter(|e| !is_output_artifact(&e.abs_path, &skip))
-        .collect();
-    let dropped = before.saturating_sub(filtered.len());
-    if dropped > 0 {
-        // Counted as excluded rather than special; these are intentional self-skips.
-        stats.skipped_excluded = stats.skipped_excluded.saturating_add(dropped as u64);
-        debug!(
-            dropped,
-            output = %output.display(),
-            "include-cwd skipped self output/partial"
-        );
-    }
-    stats.selected = filtered.len() as u64;
-    Ok((filtered, stats))
-}
-
-/// Paths to skip when packing CWD: final `-o` and `{out}.partial` (absolute form).
-fn output_artifact_paths(output: &Path) -> (PathBuf, PathBuf) {
-    let final_abs = std::path::absolute(output).unwrap_or_else(|_| output.to_path_buf());
-    let partial = partial_path_for(output);
-    let partial_abs = std::path::absolute(&partial).unwrap_or(partial);
-    (final_abs, partial_abs)
-}
-
-fn is_output_artifact(abs: &Path, skip: &(PathBuf, PathBuf)) -> bool {
-    let abs = std::path::absolute(abs).unwrap_or_else(|_| abs.to_path_buf());
-    paths_equal(&abs, &skip.0) || paths_equal(&abs, &skip.1)
-}
-
-fn paths_equal(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    // Best-effort when both exist: same file via canonicalize.
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
+    collect_from_sources(&[spec], &RuleSet::new())
 }
 
 /// True when `user_src` is missing/unreadable with skippable I/O (NotFound, EACCES, …).
@@ -419,6 +399,17 @@ pub fn run_create(args: CreateArgs) -> Result<()> {
             );
             return Ok(());
         }
+        // When the walk had to skip paths (unreadable/vanished), say so — a bare
+        // "empty archive" hides permission problems behind an empty-looking tree.
+        let walk_skips = stats
+            .skipped_special
+            .saturating_add(stats.skipped_files_from_missing)
+            .saturating_add(stats.skipped_missing_src);
+        if walk_skips > 0 {
+            return Err(Error::Message(format!(
+                "empty archive: no members to write; {walk_skips} path(s) were skipped during selection (unreadable or vanished) — re-run with -v for detail"
+            )));
+        }
         return Err(Error::EmptyArchive);
     }
 
@@ -432,15 +423,27 @@ pub fn run_create(args: CreateArgs) -> Result<()> {
     }
 }
 
+/// Optional verify hook run against the finished partial before commit.
+type VerifyHook = Option<Box<dyn FnOnce(&Path) -> Result<()>>>;
+
 /// Merge encode soft-skip counts into selection stats; fail or allow when nothing written.
+///
+/// When `verify` is set it runs against the **partial** file before commit:
+/// a failed verification cleans the partial and leaves any previous final
+/// archive untouched (never replace a good archive with a suspect one).
+///
+/// `--strict`: the archive is still committed, but the command exits 1 when
+/// any selected member vanished or was padded at encode (rsync exit-23 style).
+#[allow(clippy::too_many_arguments)]
 fn finish_create_write(
     args: &CreateArgs,
-    paths: &crate::pipeline::output::OutputPaths,
+    paths: &OutputPaths,
     selected_count: usize,
     mut stats: SelectionStats,
     write_stats: CreateWriteStats,
     restrictions: &RestrictionReport,
     success_msg: impl FnOnce(u64) -> String,
+    verify: VerifyHook,
 ) -> Result<()> {
     stats.skipped_vanished = stats
         .skipped_vanished
@@ -467,7 +470,10 @@ fn finish_create_write(
         )));
     }
 
-    commit_output(paths)?;
+    match verify {
+        Some(v) => verify_and_commit(paths, v)?,
+        None => commit_output(paths)?,
+    }
     restrictions.eprint_compact();
     soft_skip_flush_stderr();
     print_selection_summary(&stats, false);
@@ -476,9 +482,18 @@ fn finish_create_write(
         path = %paths.final_path.display(),
         written = write_stats.members_written,
         skipped_vanished = stats.skipped_vanished,
+        padded = write_stats.padded,
         "create complete"
     );
     eprintln!("{msg}");
+    if args.strict && (write_stats.skipped_vanished > 0 || write_stats.padded > 0) {
+        return Err(Error::Message(format!(
+            "strict: {} created, but {} member(s) vanished and {} member(s) padded at encode",
+            paths.final_path.display(),
+            write_stats.skipped_vanished,
+            write_stats.padded
+        )));
+    }
     Ok(())
 }
 
@@ -513,8 +528,7 @@ fn run_create_sevenz(
         std::thread::available_parallelism()
             .map(|p| p.get() as u32)
             .unwrap_or(1)
-            .min(4)
-            .max(1)
+            .clamp(1, 4)
     } else {
         1
     };
@@ -547,6 +561,11 @@ fn run_create_sevenz(
             let written = write_stats.members_written;
             let method_s = method.as_str().to_string();
             let out_disp = paths.final_path.display().to_string();
+            let verify: VerifyHook = if args.verify {
+                Some(Box::new(move |p| verify_create_archive(p, written as usize)))
+            } else {
+                None
+            };
             finish_create_write(
                 args,
                 &paths,
@@ -559,18 +578,14 @@ fn run_create_sevenz(
                         "created {w} member(s) → {out_disp} (format 7z, method {method_s}, concurrency {concurrency})"
                     )
                 },
+                verify,
             )?;
-            if written > 0 {
-                if timings_enabled() {
-                    eprintln!(
-                        "timings: total={}ms encode={}ms members={written} concurrency={concurrency}",
-                        t0.elapsed().as_millis(),
-                        encode_ms,
-                    );
-                }
-                if args.verify {
-                    verify_create_archive(&paths.final_path, written as usize)?;
-                }
+            if written > 0 && timings_enabled() {
+                eprintln!(
+                    "timings: total={}ms encode={}ms members={written} concurrency={concurrency}",
+                    t0.elapsed().as_millis(),
+                    encode_ms,
+                );
             }
             Ok(())
         }
@@ -602,9 +617,19 @@ fn run_create_tar_zstd(
     let paths = prepare_output(&args.output, args.force)?;
     match write_tar_zstd(&paths.partial_path, entries, args.level) {
         Ok(write_stats) => {
-            let written = write_stats.members_written;
             let out_disp = paths.final_path.display().to_string();
             let level = args.level;
+            let verify: VerifyHook = if args.verify {
+                Some(Box::new(move |p| {
+                    // List actual index length after soft-skips (parent dirs included).
+                    let listed = crate::archive::list_tar_zstd_members(p)?;
+                    crate::archive::verify_tar_zstd(p, listed.members.len())?;
+                    eprintln!("verify ok: {} member(s), tar-zstd", listed.members.len());
+                    Ok(())
+                }))
+            } else {
+                None
+            };
             finish_create_write(
                 args,
                 &paths,
@@ -617,16 +642,8 @@ fn run_create_tar_zstd(
                         "created {w} content member(s) → {out_disp} (format tar-zstd, level {level})"
                     )
                 },
+                verify,
             )?;
-            if written > 0 && args.verify {
-                // List actual index length after soft-skips (parent dirs included).
-                let listed = crate::archive::list_tar_zstd_members(&paths.final_path)?;
-                crate::archive::verify_tar_zstd(&paths.final_path, listed.members.len())?;
-                eprintln!(
-                    "verify ok: {} member(s), tar-zstd",
-                    listed.members.len()
-                );
-            }
             Ok(())
         }
         Err(e) => {
@@ -653,9 +670,18 @@ fn run_create_tar_lz4(
     let paths = prepare_output(&args.output, args.force)?;
     match write_tar_lz4(&paths.partial_path, entries, args.level) {
         Ok(write_stats) => {
-            let written = write_stats.members_written;
             let out_disp = paths.final_path.display().to_string();
             let level = args.level;
+            let verify: VerifyHook = if args.verify {
+                Some(Box::new(move |p| {
+                    let listed = crate::archive::list_tar_lz4_members(p)?;
+                    crate::archive::verify_tar_lz4(p, listed.members.len())?;
+                    eprintln!("verify ok: {} member(s), tar-lz4", listed.members.len());
+                    Ok(())
+                }))
+            } else {
+                None
+            };
             finish_create_write(
                 args,
                 &paths,
@@ -668,15 +694,8 @@ fn run_create_tar_lz4(
                         "created {w} content member(s) → {out_disp} (format tar-lz4, level {level})"
                     )
                 },
+                verify,
             )?;
-            if written > 0 && args.verify {
-                let listed = crate::archive::list_tar_lz4_members(&paths.final_path)?;
-                crate::archive::verify_tar_lz4(&paths.final_path, listed.members.len())?;
-                eprintln!(
-                    "verify ok: {} member(s), tar-lz4",
-                    listed.members.len()
-                );
-            }
             Ok(())
         }
         Err(e) => {
@@ -706,6 +725,15 @@ fn run_create_seekable_zstd(
             let written = write_stats.members_written;
             let out_disp = paths.final_path.display().to_string();
             let level = args.level;
+            let verify: VerifyHook = if args.verify {
+                Some(Box::new(move |p| {
+                    crate::archive::verify_seekable_zstd(p, written as usize)?;
+                    eprintln!("verify ok: {written} member(s), seekable-zstd");
+                    Ok(())
+                }))
+            } else {
+                None
+            };
             finish_create_write(
                 args,
                 &paths,
@@ -718,11 +746,8 @@ fn run_create_seekable_zstd(
                         "created {w} member(s) → {out_disp} (format seekable-zstd, level {level})"
                     )
                 },
+                verify,
             )?;
-            if written > 0 && args.verify {
-                crate::archive::verify_seekable_zstd(&paths.final_path, written as usize)?;
-                eprintln!("verify ok: {written} member(s), seekable-zstd");
-            }
             Ok(())
         }
         Err(e) => {
@@ -739,6 +764,9 @@ struct PreparedMember {
     mtime: Option<u64>,
     empty: bool,
     compressed: Option<CompressedPack>,
+    /// Compressed pack size (0 for empty/vanished) — drives write-side
+    /// backpressure so a slow disk cannot let encoded packs pile up in RAM.
+    packed_len: u64,
 }
 
 fn write_create_archive(
@@ -786,23 +814,67 @@ fn encode_one(
     let mtime = entry.mtime_unix.map(filetime_from_unix_secs);
 
     // Always probe open for empty files too — zero-byte vanish must soft-skip
-    // (no phantom empty member). EINTR is retried (not soft-skipped).
+    // (no phantom empty member). EINTR is retried (not soft-skipped). A file
+    // that grew past 0 between selection and open is compressed at its real
+    // current size rather than archived as a wrongly-empty member.
     if entry.size == 0 {
-        match crate::util::open_file_for_encode(&entry.abs_path) {
-            Ok(_) => {
-                return Ok(Some(PreparedMember {
-                    name: entry.archive_name.clone(),
-                    mtime,
-                    empty: true,
-                    compressed: None,
-                }));
-            }
+        let mut f = match crate::util::open_file_for_encode(&entry.abs_path) {
+            Ok(f) => f,
             Err(Error::Vanished(_)) => {
                 soft_skip_note(SoftKind::Vanished, &entry.archive_name);
                 return Ok(None);
             }
             Err(e) => return Err(e),
+        };
+        let cur = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if cur == 0 {
+            return Ok(Some(PreparedMember {
+                name: entry.archive_name.clone(),
+                mtime,
+                empty: true,
+                compressed: None,
+                packed_len: 0,
+            }));
         }
+        let mut data = Vec::new();
+        // File-level workers: no extra zstd nbWorkers (avoid oversubscription).
+        return match crate::archive::sevenz::compress_reader_append_pack_sized(
+            &mut f,
+            method,
+            level,
+            Some(cur),
+            0,
+            &mut data,
+            Some(&entry.abs_path),
+        ) {
+            Ok((props, content_crc, unpack_size, pack_crc, pack_size)) => Ok(Some(PreparedMember {
+                name: entry.archive_name.clone(),
+                mtime,
+                empty: false,
+                compressed: Some(CompressedPack {
+                    data,
+                    method_id: method.method_id().to_vec(),
+                    method_props: props,
+                    crc32: content_crc,
+                    uncompressed_size: unpack_size,
+                    pack_crc,
+                }),
+                packed_len: pack_size,
+            })),
+            Err(Error::Vanished(_)) => {
+                soft_skip_note(SoftKind::Vanished, &entry.archive_name);
+                Ok(None)
+            }
+            Err(Error::Io(e)) if is_skippable_fs_io(&e) => {
+                soft_skip_note_detail(
+                    SoftKind::Vanished,
+                    &entry.archive_name,
+                    Some(&e.to_string()),
+                );
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        };
     }
 
     // File-level workers: no extra zstd nbWorkers (avoid oversubscription).
@@ -811,6 +883,7 @@ fn encode_one(
             name: entry.archive_name.clone(),
             mtime,
             empty: false,
+            packed_len: compressed.data.len() as u64,
             compressed: Some(compressed),
         })),
         Err(Error::Vanished(_)) => {
@@ -903,6 +976,10 @@ fn write_create_parallel(
             let mut next_write = 0usize;
             let mut running_sum = 0u64;
             let mut running_count = 0usize;
+            // Completed but not yet written packs also hold memory: pause
+            // admission while they exceed the budget (write-side backpressure,
+            // so a slow disk cannot let encoded packs pile up unboundedly).
+            let mut pending_bytes = 0u64;
             let mut stats = CreateWriteStats::default();
             // None = vanished/skipped at encode; still advances write order.
             let mut pending: BTreeMap<usize, Option<PreparedMember>> = BTreeMap::new();
@@ -914,6 +991,7 @@ fn write_create_parallel(
 
                 // Admit jobs under concurrency + size budget.
                 while next_admit < n
+                    && (size_budget == 0 || pending_bytes <= size_budget)
                     && can_admit(
                         running_sum,
                         running_count,
@@ -955,11 +1033,15 @@ fn write_create_parallel(
                 running_count = running_count.saturating_sub(1);
 
                 let prepared = result?;
+                pending_bytes = pending_bytes.saturating_add(
+                    prepared.as_ref().map(|p| p.packed_len).unwrap_or(0),
+                );
                 pending.insert(idx, prepared);
 
                 // OPT-02: stream write in order as soon as next index is ready.
                 while let Some(opt) = pending.remove(&next_write) {
                     if let Some(p) = opt {
+                        pending_bytes = pending_bytes.saturating_sub(p.packed_len);
                         if p.empty {
                             writer.push_packed_with_mtime(
                                 p.name,
@@ -1139,6 +1221,7 @@ pub(crate) fn test_create_args(
         newer_than: None,
         verify: false,
         allow_empty: false,
+        strict: false,
         sources,
     }
 }

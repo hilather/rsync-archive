@@ -137,16 +137,21 @@ Run before every commit when `src/` or `tests/` (or behavior) changed.
 | Embed method | **Copy** `0x00` (store), no recompress |
 | Embed naming | **Basename flatten** unless `--keep-path` |
 | Overwrite | **Error** if `-o` exists unless `--force` |
-| Atomic write | `OUT.partial` → rename after successful finish |
+| Atomic write | Unique `OUT.partial.<pid>.<seq>` → fsync → rename (atomic replace on Unix); stale partials reclaimed when the owning pid is dead; concurrent runs at the same `-o` never share a scratch file (last commit wins, each committed archive complete) |
+| Verify | `--verify` runs on the **partial before commit**; failed verify removes the partial and keeps any previous `-o` |
+| `--strict` | **Off**; on: archive still written, exit **1** if any selected member vanished or was padded at encode |
+| Self-exclusion | `-o` and its `OUT.partial*` temps are excluded from **all** sources (SRC, `--files-from`, `--include-cwd`) |
+| Symlink SRC arg | **Followed** (rsync arg behavior); members keep the link's name |
+| Tar ≥ 8 GiB members | ustar octal `size`/`mtime` clamp to 11-digit max; true values in pax `size=` / `mtime=` records (no silent truncation) |
 | Empty write | **Error** (dry-run of empty selection may exit 0 with message) |
 | `--allow-empty` | **Off**; empty selection or all members soft-skipped at encode → exit 0, **no** `-o` + warning; without flag hard-fail |
-| Encode soft-skip | Open-time vanish/EACCES/ESTALE → omit member (`skipped_vanished`); all soft-skipped → error unless `--allow-empty` |
+| Encode soft-skip | Open-time vanish/EACCES/ESTALE → omit member (`skipped_vanished`); source mid-read EIO → drop member too; tar/seekable short mid-read → zero-pad + warn (`padded` count, trips `--strict`); all soft-skipped → error unless `--allow-empty`; destination write errors always abort |
 | Symlinks | **tar-zstd / tar-lz4:** archived as typeflag `'2'` (linkname; size 0). **7z / seekable-zstd:** skipped (counted). Special files always skipped. |
 | Hard links | **Unix:** first `(dev,ino)` path is full file; later → `HardLink` (size 0). **tar-zstd / tar-lz4:** typeflag `'1'` (linkname = first archive path). **7z / seekable-zstd:** skip hard-link members (keep first file). Non-Unix: no detection. |
 | `--files-from` | Exclusive of `SRC...`; paths relative to **CWD** unless absolute |
 | `--files-from-skip-missing` | **Off**; soft-skip missing/unreadable list lines (default hard-fail) |
 | Multi-SRC missing root | Soft-skip when ≥2 SRCs or `--include-cwd`; single missing SRC hard-fails |
-| `--include-cwd` | **Off** by default; pack CWD at archive root; skip `-o`/`.partial`; **no rsync filters** on CWD |
+| `--include-cwd` | **Off** by default; pack CWD at archive root; **no rsync filters** on CWD (`-o`/`.partial` self-exclusion is global, not CWD-only) |
 | Patterns without `/` (and without `**`) | Match **basename** (e.g. `*.tmp` matches `dir/a.tmp`); unanchored multi-segment end-anchored; prefer `--filter-from` for ordered mixes |
 | Streaming | Peak RAM O(dict + I/O buffers), not O(file size) for create |
 
@@ -168,7 +173,7 @@ Run before every commit when `src/` or `tests/` (or behavior) changed.
 | `src/select/dir_budget.rs` | `--dir-max-size` + `--dir-max-files` (both recursive); `RestrictionReport` |
 | `src/select/restrict_lists.rs` | `--file-size-from`, `--dir-max-size-from` parsers/apply |
 | `src/select/global_restrict.rs` | `--max-size`/`--min-size`/`--newer-than` + global `--max-total-size`/`--max-files` |
-| `src/pipeline/output.rs` | `*.partial` naming, `--force` check, rename commit |
+| `src/pipeline/output.rs` | unique `*.partial.<pid>.<seq>` naming + stale reclaim, `--force` check, fsync + rename commit, verify-before-commit |
 | `src/pipeline/create.rs` | **`create` selection + multi-method 7z / seekable-zstd** (partial+rename, verify) |
 | `src/archive/sevenz/lzma2_writer.rs` | `NonsolidLzma2Writer` — non-solid create packs (all methods) |
 | `src/archive/sevenz/codec.rs` | LZMA2 / Zstd / LZ4 encode; optional `liblzma` + `lz4-hc` features |

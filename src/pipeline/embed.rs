@@ -3,7 +3,9 @@
 use crate::archive::NonsolidStoreWriter;
 use crate::cli::EmbedArgs;
 use crate::error::{Error, Result};
-use crate::pipeline::output::{cleanup_partial, commit_output, prepare_output, OutputPaths};
+use crate::pipeline::output::{
+    cleanup_partial, commit_output, prepare_output, verify_and_commit, OutputPaths,
+};
 use crate::select::pathnorm::{
     basename_utf8, join_archive_name, normalize_archive_path, normalize_prefix, validate_member_name,
 };
@@ -106,6 +108,12 @@ pub fn plan_embed(args: &EmbedArgs) -> Result<Vec<EmbedMember>> {
 
     for src in &args.inputs {
         require_regular_file(src)?;
+        if same_file_or_path(src, &args.output) {
+            return Err(Error::Message(format!(
+                "input {} is the embed output (-o); refusing to embed a file into itself",
+                src.display()
+            )));
+        }
         apply_magic_policy(src, args.require_7z, args.allow_any)?;
         let archive_name = member_name(src, args.keep_path, prefix)?;
         if !seen.insert(archive_name.clone()) {
@@ -117,6 +125,19 @@ pub fn plan_embed(args: &EmbedArgs) -> Result<Vec<EmbedMember>> {
         });
     }
     Ok(members)
+}
+
+/// True when `a` and `b` are the same path (lexically, or the same file on disk).
+fn same_file_or_path(a: &Path, b: &Path) -> bool {
+    let la = std::path::absolute(a).unwrap_or_else(|_| a.to_path_buf());
+    let lb = std::path::absolute(b).unwrap_or_else(|_| b.to_path_buf());
+    if la == lb {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
 /// Run `rsync-archive embed`.
@@ -138,7 +159,14 @@ pub fn run_embed(args: EmbedArgs) -> Result<()> {
     let paths = prepare_output(&args.output, args.force)?;
     match write_embed(&paths, &members) {
         Ok(()) => {
-            commit_output(&paths)?;
+            // Verify the finished partial BEFORE commit: a failed verification
+            // must not replace a good previous master archive.
+            if args.verify {
+                let expected = members.len();
+                verify_and_commit(&paths, |p| verify_store_archive(p, expected))?;
+            } else {
+                commit_output(&paths)?;
+            }
             info!(
                 path = %paths.final_path.display(),
                 count = members.len(),
@@ -149,9 +177,6 @@ pub fn run_embed(args: EmbedArgs) -> Result<()> {
                 members.len(),
                 paths.final_path.display()
             );
-            if args.verify {
-                verify_store_archive(&paths.final_path, members.len())?;
-            }
             Ok(())
         }
         Err(e) => {
@@ -336,6 +361,19 @@ mod tests {
             names.iter().any(|n| n.ends_with("b.dat") || n == "b.dat"),
             "{names:?}"
         );
+    }
+
+    #[test]
+    fn embed_output_as_input_is_rejected() {
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("master.7z");
+        fs::write(&out, b"existing").unwrap();
+        let mut aargs = args(out.clone(), vec![out.clone()]);
+        aargs.allow_any = true;
+        aargs.force = true; // get past the overwrite check to the self-embed guard
+        let err = plan_embed(&aargs).unwrap_err();
+        assert!(matches!(err, Error::Message(_)), "{err:?}");
+        assert!(format!("{err}").contains("into itself"), "{err}");
     }
 
     #[test]

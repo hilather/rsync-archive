@@ -68,23 +68,49 @@ pub struct SourceSpec {
 impl SourceSpec {
     /// Build a [`SourceSpec`] from a user path string.
     ///
-    /// Does not follow symlinks for the kind check (`symlink_metadata`).
+    /// A symlink named explicitly as a SRC is **followed** (rsync follows
+    /// command-line argument symlinks; only links found *during* recursion
+    /// remain link members). `path` holds the resolved target for I/O while
+    /// archive naming still uses the path as given.
     pub fn from_user_path(s: impl AsRef<str>) -> Result<Self> {
         let original = s.as_ref().to_string();
         let trailing_slash = has_trailing_slash(&original);
-        let path = strip_trailing_seps(PathBuf::from(&original));
-        if path.as_os_str().is_empty() {
+        let given = strip_trailing_seps(PathBuf::from(&original));
+        if given.as_os_str().is_empty() {
             return Err(Error::Selection("empty source path".into()));
         }
-        let meta = std::fs::symlink_metadata(&path).map_err(|e| {
-            Error::Selection(format!("stat {}: {e}", path.display()))
+        let meta = std::fs::symlink_metadata(&given).map_err(|e| {
+            Error::Selection(format!("stat {}: {e}", given.display()))
         })?;
-        let kind = if meta.is_dir() {
+        let mut path = given.clone();
+        let kind = if meta.file_type().is_symlink() {
+            let resolved = std::fs::canonicalize(&given).map_err(|e| {
+                Error::Selection(format!(
+                    "resolve symlink source {}: {e}",
+                    given.display()
+                ))
+            })?;
+            let m = std::fs::metadata(&resolved).map_err(|e| {
+                Error::Selection(format!(
+                    "stat {} (symlink target): {e}",
+                    given.display()
+                ))
+            })?;
+            let k = if m.is_dir() {
+                SourceKind::Dir
+            } else if m.is_file() {
+                SourceKind::File
+            } else {
+                return Err(Error::NotRegularFile(given));
+            };
+            path = resolved;
+            k
+        } else if meta.is_dir() {
             SourceKind::Dir
         } else if meta.is_file() {
             SourceKind::File
         } else {
-            return Err(Error::NotRegularFile(path));
+            return Err(Error::NotRegularFile(given));
         };
         // Trailing slash on a file is unusual; treat as error for clarity.
         if trailing_slash && kind == SourceKind::File {
@@ -102,7 +128,8 @@ impl SourceSpec {
 
     /// Archive-name prefix for files under this source (no trailing `/`).
     ///
-    /// - Dir without trailing slash: basename of the directory.
+    /// - Dir without trailing slash: basename of the directory **as given**
+    ///   (a command-line symlink keeps the link's name, rsync-style).
     /// - Dir with trailing slash: empty (contents at archive root).
     /// - File: empty (member is basename only).
     pub fn archive_prefix(&self) -> Result<String> {
@@ -110,7 +137,8 @@ impl SourceSpec {
             SourceKind::File => Ok(String::new()),
             SourceKind::Dir if self.trailing_slash => Ok(String::new()),
             SourceKind::Dir => {
-                let name = pathnorm::basename_utf8(&self.path)?;
+                let given = strip_trailing_seps(PathBuf::from(&self.original));
+                let name = pathnorm::basename_utf8(&given)?;
                 Ok(name)
             }
         }
@@ -134,7 +162,11 @@ fn strip_trailing_seps(mut p: PathBuf) -> PathBuf {
 /// Map a file under a source to its archive member name.
 pub fn archive_name_for(source: &SourceSpec, file_abs: &Path) -> Result<String> {
     match source.kind {
-        SourceKind::File => pathnorm::basename_utf8(file_abs),
+        // Name after the argument as given (a command-line symlink keeps the
+        // link's name, rsync-style), not a resolved target path.
+        SourceKind::File => {
+            pathnorm::basename_utf8(&strip_trailing_seps(PathBuf::from(&source.original)))
+        }
         SourceKind::Dir => {
             let rel = file_abs
                 .strip_prefix(&source.path)

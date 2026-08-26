@@ -9,7 +9,7 @@ Audit of **rsync-archive** selection filters against **rsync 3.x** man-page
 | **Sources of truth (us)** | `docs/SELECTION.md`, `src/select/{rules,matcher,from_file,walk}.rs`, `src/pipeline/create.rs` (`build_rules`), `tests/filter_parity.rs` |
 | **Sources of truth (rsync)** | rsync 3.x man page: first-match, default include, basename vs full path, `/` anchor, trailing `/`, `**`, prune-on-exclude |
 | **Scope** | Selection only (not transfer/delete, xattrs, daemon modules) |
-| **Date** | 2026-07-30 |
+| **Date** | 2026-07-30 (updated 2026-08-15) |
 
 Related: [`SELECTION.md`](SELECTION.md) (frozen v1 behavior), [`DESIGN.md`](DESIGN.md) (K27).
 
@@ -55,6 +55,7 @@ These are **out of scope** for the frozen filter dialect (not bugs unless docs c
 | **`+/-` / include/exclude keywords** | Filter lines | `push_filter_line` | rules.rs |
 | **include-from / exclude-from bare lines** | Default action per file type; `+/-` overrides | `push_from_file_line` | from_file tests |
 | **Conservative prune** | Must not miss includes under excluded dirs when parent dirs still walkable | Prefer over-walk: if any Include may match under D, do not prune | `should_prune_dir`; prune tests |
+|| **Command-line symlink SRC** | rsync follows symlinks named as arguments | Same: arg symlinks resolve to their target for I/O; members keep the link's name | `SourceSpec::from_user_path`; walk tests |
 
 ### Include dir vs include files under dir (detail)
 
@@ -92,11 +93,11 @@ With only `+ /data/` and `- *`, a file `data/elasticsearch/x` does **not** match
 
 | ID | Gap | Detail | Suggested fix |
 |----|-----|--------|---------------|
-| **P2-1** | Character classes `[…]` | Not implemented | Optional later |
+| **P2-1** | Character classes `[…]` | Not implemented; brackets match literally | **Mitigated (2026-08):** parse-time warning when a pattern contains `[`, so ported rsync files fail loud instead of silently under-excluding |
 | **P2-2** | Trailing `***` | Not implemented; users must split rules | Optional sugar: expand `pat/***` → dir-only include/exclude semantics + `pat/**` |
-| **P2-3** | Backslash escaping | rsync: `\` escapes wildcards when any wildcard present; we normalize `\` → `/` in patterns | Document; only matter for Windows-ish patterns |
+| **P2-3** | Backslash escaping | rsync: `\` escapes wildcards when any wildcard present; we normalize `\` → `/` in patterns | **Mitigated (2026-08):** parse-time warning on `\` (rewriting to `/` changes meaning: rsync's literal `a\*` becomes `a/*`) |
 | **P2-4** | `**` mid-token (`a**b`) | rsync can span slashes inside the pattern string; we only special-case `**` as a whole segment | Rare; document |
-| **P2-5** | Prune vs rsync exclude | rsync never descends excluded dirs. We may still walk an excluded dir if a later/earlier Include *could* match under it — even when first-match would still exclude those paths (e.g. exclude `skipme/` before include `skipme/keep.txt`). Correct selection, extra I/O. | Optional: prune when no Include that both may_match_under **and** can win first-match (harder analysis) |
+| **P2-5** | Prune vs rsync exclude | rsync never descends excluded dirs; we keep walking when any Include *could* match below. **Verified vs rsync 3.2.7 (2026-08):** `+ skipme/keep.txt` *before* `- skipme/` → rsync transfers nothing from `skipme/`, we select `skipme/keep.txt`. Exclude-first orderings match rsync exactly. Deliberate (SELECTION.md prune invariant): friendlier includes, extra walk I/O | Frozen as documented divergence |
 | **P2-6** | Filter file caps | We enforce 10 MiB / 1M lines; rsync does not | Intentional safety; keep |
 | **P2-7** | Underscore as space in filter rules | rsync allows `-_*.o` instead of `- *.o` | Optional |
 | **P2-8** | Transfer-root vs multi-SRC prefixes | rsync anchoring is transfer-root dependent (trailing slash on SRC, `--relative`). We match **archive_name** (after SRC trailing-slash mapping). Document that multi-SRC without trailing slash uses basename prefixes in archive paths — filters must use those names. | Docs + examples only |
