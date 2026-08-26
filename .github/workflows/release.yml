@@ -1,7 +1,10 @@
 # First-class release: tag v* → multi-distro build artifacts + GitHub Release.
 #
-# Assets: tarballs named rsync-archive-<os>-x86_64.tar.gz containing binary `rsync-archive`.
+# Assets:
+#   - tarballs named rsync-archive-<os>-x86_64.tar.gz containing binary `rsync-archive`
+#   - Rocky 8/9/10 RPMs (nfpm) named rsync-archive-VERSION-1.rockyN.x86_64.rpm + .sha256
 # Built with default features (portable pure-Rust codecs).
+# PR-time RPM coverage lives in packages.yml (this workflow only runs on tags).
 
 name: Release
 
@@ -66,6 +69,12 @@ jobs:
   build-rocky:
     name: release-build (rocky ${{ matrix.rocky }})
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        # Absolute path: rustup writes GITHUB_PATH; GHA then execs "bash"
+        # from PATH and Rocky 9 failed with exit 127 (bash not found).
+        shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
     strategy:
       fail-fast: false
       matrix:
@@ -73,18 +82,20 @@ jobs:
     container:
       image: rockylinux/rockylinux:${{ matrix.rocky }}
     steps:
-      - name: Install build dependencies
+      # git is required before checkout; packaging/ is not available yet.
+      - name: Bootstrap git for checkout
         run: |
-          set -eux
-          # Rocky 9+ ships curl-minimal (conflicts with package "curl").
-          dnf -y install gcc gcc-c++ make ca-certificates git openssl-devel pkgconf-pkg-config tar gzip
-          if ! command -v curl >/dev/null 2>&1; then
-            dnf -y install curl --allowerasing || dnf -y install curl-minimal
-          fi
+          dnf -y install --allowerasing git ca-certificates \
+            || dnf -y install git ca-certificates
 
       - uses: actions/checkout@v4
 
-      - name: Install Rust, build, and package
+      - name: Install build dependencies
+        run: |
+          chmod +x packaging/install-rocky-build-deps.sh
+          bash packaging/install-rocky-build-deps.sh "${{ matrix.rocky }}"
+
+      - name: Install Rust, build, and tarball
         run: |
           set -eux
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -94,13 +105,27 @@ jobs:
           rustc --version
           cargo --version
           cargo build --release --locked --bin rsync-archive
+          test -x target/release/rsync-archive
           # Binary inside the archive is always plain `rsync-archive`.
+          # Distro tag is only on the .tar.gz name (do not change this name).
           PKG=rsync-archive-rocky${{ matrix.rocky }}-x86_64
           cp target/release/rsync-archive rsync-archive
           chmod +x rsync-archive
           tar -czf "${PKG}.tar.gz" rsync-archive
           sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
           ./rsync-archive --version
+
+      - name: Package RPM
+        run: |
+          test -x target/release/rsync-archive
+          chmod +x packaging/build-native-packages.sh
+          SKIP_BUILD=1 SKIP_TARBALL=1 PACKAGE_FAMILY=rpm \
+            DISTRO_LABEL=rocky${{ matrix.rocky }} OUT_DIR=dist \
+            /usr/bin/bash packaging/build-native-packages.sh
+          shopt -s nullglob
+          rpms=(dist/*.rpm)
+          test "${#rpms[@]}" -eq 1
+          test -s "${rpms[0]}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -109,6 +134,8 @@ jobs:
           path: |
             rsync-archive-rocky${{ matrix.rocky }}-x86_64.tar.gz
             rsync-archive-rocky${{ matrix.rocky }}-x86_64.tar.gz.sha256
+            dist/*.rpm
+            dist/*.rpm.sha256
           if-no-files-found: error
 
   publish:
@@ -118,14 +145,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Require tag version == Cargo.toml
+        env:
+          GITHUB_REF_TYPE: tag
+          GITHUB_REF_NAME: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          test -n "${GITHUB_REF_NAME:-}"
+          chmod +x packaging/test-version-resolve.sh
+          bash packaging/test-version-resolve.sh --resolve | tee -a "$GITHUB_ENV"
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: List assets
-        run: find dist -type f | sort
+      - name: Drop empty assets and list
+        run: |
+          find dist -type f -size 0c -print -delete || true
+          find dist -type f -size +0c | sort
+          test -n "$(find dist -name '*.tar.gz' -size +0c | head -1)"
+          test -n "$(find dist -name '*.rpm' -size +0c | head -1)"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -144,26 +184,33 @@ jobs:
             - Rsync-aligned filters: **`--filter-from`**, dir include vs `/**`, end-anchor; live rsync dry-run parity tests
             - Soft-skip vanished files at selection/open; invalid restriction-list lines ignored
             - Release tarballs contain binary **`rsync-archive`** (no OS suffix inside the tar)
+            - Rocky Linux **8 / 9 / 10** `.rpm` packages install `/usr/bin/rsync-archive`
 
 
             ### Supported CI targets
-            | Distro | Versions |
-            |--------|----------|
-            | Ubuntu LTS | 22.04, 24.04 |
-            | Rocky Linux | 8, 9, 10 |
+            | Distro | Versions | Assets |
+            |--------|----------|--------|
+            | Ubuntu LTS | 22.04, 24.04 | `.tar.gz` |
+            | Rocky Linux | 8, 9, 10 | `.tar.gz` + `.rpm` |
 
             ### Assets
-            Download the tarball matching your OS (glibc-linked; built on that distro).
-            Each archive contains a binary named **`rsync-archive`** (no OS/version suffix).
+            Download the tarball **or** RPM matching your OS (glibc-linked; built on that distro).
+            Each tarball contains a binary named **`rsync-archive`** (no OS/version suffix).
+            RPMs install to `/usr/bin/rsync-archive`. Pick `*.rocky8.*` / `*.rocky9.*` / `*.rocky10.*`.
 
             ```bash
             tar -xzf rsync-archive-<distro>-x86_64.tar.gz
             ./rsync-archive --version
+
+            # Rocky Linux
+            sudo dnf install ./rsync-archive-*.rocky9.x86_64.rpm
+            rsync-archive --version
             ```
 
             Default features: pure-Rust LZMA2 + zstd + lz4_flex (no system liblzma required).
           files: |
             dist/*.tar.gz
             dist/*.sha256
+            dist/*.rpm
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

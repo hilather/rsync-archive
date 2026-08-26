@@ -1,0 +1,144 @@
+# Rocky Linux 8/9/10 RPM packaging — PR coverage so RPM breakage is not
+# first seen at tag time. Tag publish stays in release.yml.
+#
+# Hardening from ayzenpack / ratarmount-rs:
+#   - container jobs force /usr/bin/bash (default is sh; Rocky 9 exit 127)
+#   - dnf: --allowerasing (curl-minimal), never full coreutils
+#   - Rocky 8 PowerTools / Rocky 9+10 CRB
+#   - rustup PATH + source ~/.cargo/env
+#   - tag version must match Cargo.toml (packaging/test-version-resolve.sh)
+#   - skip / fail 0-byte artifacts
+#   - never run tests under the release profile (panic = abort)
+#
+# Triggers: packaging PR paths + workflow_dispatch. No GitHub Release job.
+
+name: Packages
+
+on:
+  pull_request:
+    paths:
+      - "packaging/**"
+      - ".github/workflows/packages.yml"
+      - ".github/workflows/release.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  NFPM_VERSION: v2.41.3
+
+jobs:
+  packaging-tests:
+    name: packaging tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run packaging guards
+        run: |
+          set -euo pipefail
+          chmod +x packaging/test-*.sh packaging/*.sh
+          packaging/test-version-resolve.sh
+          packaging/test-rocky-dnf-hardening.sh
+          packaging/test-release-asset-filter.sh
+          packaging/test-nfpm-template.sh
+
+  rpm:
+    name: rpm (rocky${{ matrix.rocky }})
+    needs: [packaging-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+    strategy:
+      fail-fast: false
+      matrix:
+        rocky: ["8", "9", "10"]
+    container:
+      image: rockylinux/rockylinux:${{ matrix.rocky }}
+    steps:
+      - name: Bootstrap git for checkout
+        run: |
+          dnf -y install --allowerasing git ca-certificates \
+            || dnf -y install git ca-certificates
+
+      - uses: actions/checkout@v4
+
+      - name: Install build deps (dnf)
+        run: |
+          chmod +x packaging/install-rocky-build-deps.sh
+          bash packaging/install-rocky-build-deps.sh "${{ matrix.rocky }}"
+
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 --retry 3 --max-time 60 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "/usr/bin" >> "$GITHUB_PATH"
+          echo "/bin" >> "$GITHUB_PATH"
+          # shellcheck disable=SC1091
+          . "$HOME/.cargo/env"
+          command -v rustc
+          command -v cargo
+          command -v bash
+          test -x /usr/bin/bash
+          rustc --version
+          cargo --version
+
+      - name: Resolve package version
+        run: |
+          chmod +x packaging/test-version-resolve.sh
+          /usr/bin/bash packaging/test-version-resolve.sh --resolve | /usr/bin/tee -a "$GITHUB_ENV"
+
+      - name: Build .rpm
+        env:
+          PACKAGE_FAMILY: rpm
+          DISTRO_LABEL: rocky${{ matrix.rocky }}
+          OUT_DIR: dist
+          SKIP_TARBALL: "1"
+        run: |
+          # Rocky 9 GHA used to exit 127 here when cargo was not on PATH.
+          # shellcheck disable=SC1091
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+          hash -r || true
+          test -n "${VERSION:-}"
+          command -v cargo
+          cargo --version
+          chmod +x packaging/build-native-packages.sh
+          /usr/bin/bash packaging/build-native-packages.sh
+          shopt -s nullglob
+          rpms=(dist/*.rpm)
+          test "${#rpms[@]}" -eq 1
+          test -s "${rpms[0]}"
+          rpm -qpl "${rpms[0]}" | grep -qx /usr/bin/rsync-archive
+          ! rpm -qp --requires "${rpms[0]}" | grep -Ei 'liblzma|lzma'
+          /usr/bin/file target/release/rsync-archive | /usr/bin/tee "dist/file-info-rocky${{ matrix.rocky }}.txt"
+
+      - name: Install RPM and smoke
+        run: |
+          shopt -s nullglob
+          rpms=(dist/*.rpm)
+          test "${#rpms[@]}" -eq 1
+          # ./ prefix so dnf treats it as a local file, not a repo name.
+          # --nogpgcheck: nfpm RPMs are unsigned.
+          dnf -y install --nogpgcheck "./${rpms[0]}"
+          command -v rsync-archive
+          rsync-archive --version | tee "dist/version-rocky${{ matrix.rocky }}.txt"
+          grep -F "${VERSION}" "dist/version-rocky${{ matrix.rocky }}.txt"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rpm-rocky${{ matrix.rocky }}-x86_64
+          path: |
+            dist/*.rpm
+            dist/*.rpm.sha256
+            dist/file-info-*.txt
+            dist/version-*.txt
+          if-no-files-found: error
