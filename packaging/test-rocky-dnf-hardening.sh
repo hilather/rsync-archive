@@ -90,5 +90,14 @@ grep -q 'rocky8' "$README" && grep -q 'rocky9' "$README" && grep -q 'rocky10' "$
   && pass "README names Rocky 8/9/10 RPM assets" \
   || bad "README must tell users to pick rocky8 / rocky9 / rocky10 RPMs"
 
+# | tee steps must run under pipefail. GitHub default shell is bash -e {0}
+# (no pipefail). A file-level grep is not enough: Rocky jobs already set
+# defaults.run.shell with -o pipefail, which must not cover ubuntu/publish.
+if python3 "$ROOT/packaging/check-release-tee-pipefail.py" "$RELEASE_YML"; then
+  pass "release.yml | tee steps run under pipefail"
+else
+  bad "release.yml has a | tee step without pipefail"
+fi
+
 [[ "$fail" -eq 0 ]] || exit 1
 echo "OK: Rocky dnf / workflow hardening ($ROOT)"
